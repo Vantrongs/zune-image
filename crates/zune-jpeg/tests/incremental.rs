@@ -958,6 +958,26 @@ fn chunked_fresh_decoder_byte_by_byte() {
 }
 
 #[test]
+fn superseded_invalid_dht_definition_is_rejected() {
+    let base = include_bytes!("images/optimized-24x16.jpg");
+    let sos = base.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+    let mut valid = [0; 18];
+    valid[1] = 1;
+    let mut bad_symbol = valid;
+    bad_symbol[17] = 16;
+    let mut full_tree = vec![0; 19];
+    full_tree[1] = 2;
+    for invalid in [bad_symbol.as_slice(), &full_tree] {
+        let marker = marker_segment(0xc4, &[invalid, &valid].concat());
+        let input = [&base[..sos], &marker, &base[sos..]].concat();
+        assert!(matches!(
+            JpegDecoder::new(ZCursor::new(input)).decode_headers(),
+            Err(DecodeErrors::HuffmanDecode(_))
+        ));
+    }
+}
+
+#[test]
 fn progressive_resume_keeps_first_sos_quantization_tables() {
     // Insert a DQT redefining table 0 before the second scan of a progressive image.
     // Components keep the tables in effect at the first SOS, so a decode resumed at

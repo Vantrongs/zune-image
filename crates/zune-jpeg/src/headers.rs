@@ -21,7 +21,7 @@ use zune_core::log::{trace, warn};
 use crate::components::{Components, SampleRatios};
 use crate::decoder::{ExtendedXmpSegment, GainMapInfo, ICCChunk, JpegDecoder, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
-use crate::huffman::HuffmanTable;
+use crate::huffman::HuffmanDefinition;
 use crate::misc::{SOFMarkers, UN_ZIGZAG};
 
 const MARKER_BODY_CANCEL_CHUNK_SIZE: usize = 4096;
@@ -133,11 +133,9 @@ pub(crate) fn parse_huffman<T: ZByteReaderTrait>(
 where
 {
     with_marker_body(decoder, |decoder, mut cursor| {
-        let is_progressive = decoder.is_progressive;
-        // Parse the body in two passes so we never mutate `decoder` if the body
-        // turns out to be malformed: first build all tables into a local Vec,
-        // then commit them in a tight loop.
-        let mut new_tables: Vec<(u8, usize, HuffmanTable)> = Vec::new();
+        let dc_limit = if !decoder.seen_sof || decoder.info.sof.is_lossless() { 16 } else { 15 };
+        let mut definitions: [Option<HuffmanDefinition>; 2 * MAX_COMPONENTS] =
+            core::array::from_fn(|_| None);
         while cursor.remaining() > 16 {
             // HT information
             let ht_info = cursor.read_u8()?;
@@ -171,27 +169,26 @@ where
                 )));
             }
             // symbols in increasing code length
-            let mut symbols = [0; 256];
-            cursor.read_exact(&mut symbols[0..(symbols_sum as usize)])?;
-            let table = if dc_or_ac == 0
-                && (!decoder.seen_sof || decoder.info.sof.is_lossless())
-            {
-                HuffmanTable::new_lossless(&num_symbols, symbols)?
-            } else {
-                HuffmanTable::new(&num_symbols, symbols, dc_or_ac == 0, is_progressive)?
-            };
-            new_tables.push((dc_or_ac, index, table));
+            let start = cursor.position;
+            cursor.position += symbols_sum as usize;
+            let slot = index + usize::from(dc_or_ac) * MAX_COMPONENTS;
+            definitions[slot] = Some(HuffmanDefinition::new(
+                num_symbols, &cursor.body[start..cursor.position], (dc_or_ac == 0).then_some(dc_limit)
+            )?);
         }
         if cursor.remaining() > 0 {
             return Err(DecodeErrors::FormatStatic("Bogus Huffman table definition"));
         }
         // Commit phase: only after the entire body parsed cleanly.
-        for (dc_or_ac, index, table) in new_tables {
-            decoder.preserve_first_sos_tables(1 << (index + usize::from(dc_or_ac) * MAX_COMPONENTS));
-            if dc_or_ac == 0 {
-                decoder.entropy_tables.dc_huffman[index] = Some(table);
-            } else {
-                decoder.entropy_tables.ac_huffman[index] = Some(table);
+        for (slot, definition) in definitions.into_iter().enumerate() {
+            if let Some(definition) = definition {
+                decoder.preserve_first_sos_tables(1 << slot);
+                let destination = if slot < MAX_COMPONENTS {
+                    &mut decoder.entropy_tables.dc_huffman[slot]
+                } else {
+                    &mut decoder.entropy_tables.ac_huffman[slot - MAX_COMPONENTS]
+                };
+                *destination = Some(definition.expand());
             }
         }
         Ok(())
@@ -280,9 +277,7 @@ where
 #[allow(clippy::cast_possible_truncation, clippy::needless_range_loop)]
 pub(crate) fn parse_dqt<T: ZByteReaderTrait>(img: &mut JpegDecoder<T>) -> Result<(), DecodeErrors> {
     with_marker_body(img, |img, mut cursor| {
-        // Build the new tables into a local Vec so the body either commits
-        // entirely or commits not at all.
-        let mut new_tables: Vec<(usize, [i32; 64])> = Vec::new();
+        let mut new_tables = img.qt_tables;
         while cursor.remaining() > 0 {
             let qt_info = cursor.read_u8()?;
             // 0 = 8 bit otherwise 16 bit dqt
@@ -327,12 +322,10 @@ pub(crate) fn parse_dqt<T: ZByteReaderTrait>(img: &mut JpegDecoder<T>) -> Result
             };
 
             trace!("Assigning qt table {table_position} with precision {precision}");
-            new_tables.push((table_position, dct_table));
+            new_tables[table_position] = Some(dct_table);
         }
         // Commit phase.
-        for (table_position, dct_table) in new_tables {
-            img.qt_tables[table_position] = Some(dct_table);
-        }
+        img.qt_tables = new_tables;
         Ok(())
     })
 }
