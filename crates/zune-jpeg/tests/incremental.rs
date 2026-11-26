@@ -974,10 +974,16 @@ fn progressive_resume_keeps_first_sos_quantization_tables() {
     dqt_body.extend_from_slice(&[99; 64]);
     let mut data = base[..second_sos].to_vec();
     data.extend_from_slice(&marker_segment(0xDB, &dqt_body));
+    // Later DC scans only refine coefficients. Replacing DC 0 must affect
+    // neither resumed output nor the first DC scan when replaying.
+    let mut dc = [0; 18];
+    dc[1] = 1;
+    dc[17] = 14;
+    data.extend_from_slice(&marker_segment(0xC4, &dc));
     data.extend_from_slice(&base[second_sos..]);
     let data = &data[..];
 
-    let expected = decode_oneshot(data);
+    let expected = decode_oneshot(base);
     for cutoff in (second_sos + 69..data.len()).step_by(16) {
         let limit = Rc::new(Cell::new(data.len()));
         let cursor = GrowableCursor::new(data, Rc::clone(&limit));
@@ -987,6 +993,7 @@ fn progressive_resume_keeps_first_sos_quantization_tables() {
             .decode_headers()
             .expect("headers are before the cutoff");
         let mut out = vec![0u8; decoder.output_buffer_size().unwrap()];
+        let quantizers = decoder.raw_output().quantization_tables().unwrap();
         limit.set(cutoff);
         let _ = decoder.decode_into(&mut out);
         limit.set(data.len());
@@ -994,6 +1001,8 @@ fn progressive_resume_keeps_first_sos_quantization_tables() {
             .decode_into(&mut out)
             .expect("full input should complete the decode");
         assert_pixels_match(&out, &expected, "progressive_dqt_between_scans", cutoff);
+        assert_eq!(decoder.decode().unwrap(), expected);
+        assert_eq!(decoder.raw_output().quantization_tables().unwrap(), quantizers);
     }
 }
 
