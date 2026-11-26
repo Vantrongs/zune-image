@@ -865,3 +865,19 @@ fn dnl_scanlines_are_rejected_before_false_completion() {
     ));
     assert_eq!(scanlines.output_scanline(), 0);
 }
+
+#[test]
+fn finish_resumes_after_a_trailing_app_segment() {
+    let base = include_bytes!("../../../test-images/jpeg/fancy_narrow_422_4x3.jpg");
+    let mut data = base.strip_suffix(&[0xff, 0xd9]).unwrap().to_vec();
+    data.extend_from_slice(&[0xff, 0xe3, 0, 6, 1, 0xff, 0xd9, 2]);
+    let limit = Rc::new(Cell::new(data.len()));
+    data.extend_from_slice(&[0xff, 0xd9]);
+    let mut decoder = JpegDecoder::new(GrowableCursor::new(&data, Rc::clone(&limit)));
+    let mut scanlines = decoder.scanline_output();
+    assert_eq!(scanlines.start().unwrap(), ScanlineStatus::Ready);
+    assert_eq!(scanlines.finish().unwrap(), ScanlineStatus::NeedMoreInput);
+    assert_eq!(scanlines.output_scanline(), 3);
+    limit.set(data.len());
+    assert_eq!(scanlines.finish().unwrap(), ScanlineStatus::Complete);
+}

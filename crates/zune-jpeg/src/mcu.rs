@@ -531,7 +531,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let final_pull_row = output.requested_raw_stripe().is_some()
                         && i + 1 == scan_mcu_height;
                     if pull_row_ready && self.pending_dnl_height.is_none() {
-                        if final_pull_row {
+                        if i + 1 == scan_mcu_height {
                             if let McuContinuation::InterScanMarker(marker) = &terminate {
                                 // `check_stream_marker_after_mcu_width` removes the marker before
                                 // returning it. Keep it in the final-row checkpoint so a suspended
@@ -1232,7 +1232,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.todo = self.todo.wrapping_sub(1);
 
             if self.todo == 0 {
-                let handled_restart = self.handle_rst_main_with_status(stream)?;
+                let handled_restart = self.consume_due_restart(stream)?;
                 if handled_restart && self.pending_dnl_height.is_none() {
                     // Coefficient buffers (`raw_coeff` and `progressive`)
                     // live on the decoder across `decode_into` calls, so

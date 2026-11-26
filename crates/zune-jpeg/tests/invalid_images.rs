@@ -732,3 +732,43 @@ fn test_panic_on_slice() {
     let  _ = JpegDecoder::new(ZCursor::new(JPEG_DATA)).decode();
 }
 
+
+#[test]
+fn strict_progressive_restart_before_remaining_mcus() {
+    // Constant grayscale controls encoded with cjpeg. The AC scans have four
+    // MCUs, restarting every two. The DC scans have five, restarting every four.
+    let ac = include_bytes!("images/progressive-ac-control.jpg").as_slice();
+    let dc = include_bytes!("images/progressive-dc-control.jpg").as_slice();
+    for (data, scan) in [(ac, 1), (ac, 2), (dc, 1)] {
+        let range = &scan_data(data)[scan];
+        let rst = data[range.clone()].windows(2).position(|m| m == [0xff, 0xd0]).unwrap();
+        let mut short = data[..range.start + rst].to_vec();
+        short.extend([0xff, 0xd9]);
+        for (input, complete) in [(data, true), (&short[..], false)] {
+            assert_strict_completion(input, complete);
+            let options = DecoderOptions::default().set_strict_mode(true);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(input), options);
+            let mut session = decoder.scanline_output();
+            session.start().unwrap();
+            if complete {
+                assert_eq!(session.finish().unwrap(), zune_jpeg::ScanlineStatus::Complete);
+            } else {
+                assert!(matches!(session.finish(), Err(DecodeErrors::FormatStatic(_))));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "arith")]
+#[test]
+fn strict_arithmetic_ac_band_must_include_the_coded_coefficient() {
+    // cjpeg encoded an 8x8 vertical grayscale ramp. AC coefficient 1 is
+    // zero and coefficient 2 is nonzero in its second scan.
+    let valid = include_bytes!("images/progressive-arith-control.jpg");
+    assert_strict_completion(valid, true);
+    let mut narrow = valid.to_vec();
+    let entropy_start = scan_data(valid)[1].start;
+    narrow[entropy_start - 2] = 1; // Se
+    assert_strict_completion(&narrow, false);
+    assert_eq!(decode_luma(&narrow, false).unwrap().len(), 64);
+}
