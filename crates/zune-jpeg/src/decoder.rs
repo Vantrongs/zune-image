@@ -219,7 +219,8 @@ pub(crate) struct SosParamsSnapshot {
 #[derive(Clone)]
 pub(crate) struct ScanHeaderStateSnapshot {
     pub(crate) qt_tables:        [Option<[i32; 64]>; MAX_COMPONENTS],
-    pub(crate) entropy_tables:   EntropyTables,
+    entropy_tables: Option<Arc<EntropyTables>>,
+    huffman_slots: u8,
     pub(crate) restart_interval: usize,
     pub(crate) input_colorspace: ColorSpace,
     pub(crate) adobe_transform:  Option<u8>,
@@ -1871,10 +1872,14 @@ where
         }
     }
 
-    pub(crate) fn capture_scan_header_state(&self) -> ScanHeaderStateSnapshot {
+    fn capture_scan_header_state(&self, save_entropy: bool) -> ScanHeaderStateSnapshot {
         ScanHeaderStateSnapshot {
             qt_tables:        self.qt_tables,
-            entropy_tables:   self.entropy_tables.clone(),
+            entropy_tables:   save_entropy.then(|| Arc::new(self.entropy_tables.clone())),
+            huffman_slots: self.entropy_tables.dc_huffman.iter()
+                .chain(&self.entropy_tables.ac_huffman)
+                .enumerate()
+                .fold(0, |mask, (i, table)| mask | (u8::from(table.is_some()) << i)),
             restart_interval: self.restart_interval,
             input_colorspace: self.input_colorspace,
             adobe_transform:  self.adobe_transform,
@@ -1885,7 +1890,17 @@ where
 
     pub(crate) fn restore_scan_header_state(&mut self, snapshot: &ScanHeaderStateSnapshot) {
         self.qt_tables = snapshot.qt_tables;
-        self.entropy_tables = snapshot.entropy_tables.clone();
+        if let Some(saved) = &snapshot.entropy_tables {
+            self.entropy_tables.clone_from(saved);
+        }
+        // A deferred copy may include slots filled since first SOS (e.g. MJPEG defaults).
+        for (i, slot) in self.entropy_tables.dc_huffman.iter_mut()
+            .chain(&mut self.entropy_tables.ac_huffman).enumerate()
+        {
+            if snapshot.huffman_slots & (1 << i) == 0 {
+                *slot = None;
+            }
+        }
         self.restart_interval = snapshot.restart_interval;
         self.input_colorspace = snapshot.input_colorspace;
         self.adobe_transform = snapshot.adobe_transform;
@@ -1893,11 +1908,25 @@ where
         self.is_mjpeg = snapshot.is_mjpeg;
     }
 
+    pub(crate) fn preserve_first_sos_tables(&mut self, changed_slots: u8) {
+        if let Some(state) = &mut self.scan_state {
+            let snapshot = &mut state.header_snapshot;
+            if snapshot.entropy_tables.is_none() && snapshot.huffman_slots & changed_slots != 0 {
+                snapshot.entropy_tables = Some(Arc::new(self.entropy_tables.clone()));
+            }
+        }
+    }
+
+    pub(crate) fn capture_checkpoint_header_state(&mut self) -> ScanHeaderStateSnapshot {
+        self.preserve_first_sos_tables(u8::MAX);
+        self.capture_scan_header_state(true)
+    }
+
     fn enter_scan_state(&mut self) -> Result<(), DecodeErrors> {
         let scan_start_position = self.stream_position()?;
         let append_snapshot = HeaderAppendStateSnapshot::capture(self);
         let sos_snapshot = self.capture_sos_params();
-        let header_snapshot = self.capture_scan_header_state();
+        let header_snapshot = self.capture_scan_header_state(self.is_arithmetic);
         self.scan_state = Some(Box::new(ScanDecodeState {
             scan_start_position,
             scan_start_height: self.info.height,
@@ -2018,7 +2047,7 @@ where
         let stream_position = self.stream_position()?;
         let append_snapshot = HeaderAppendStateSnapshot::capture(self);
         let sos_snapshot = self.capture_sos_params();
-        let header_snapshot = self.capture_scan_header_state();
+        let header_snapshot = self.capture_checkpoint_header_state();
 
         if let Some(state) = self.scan_state.as_mut() {
             state.progressive_checkpoint = Some(Box::new(ProgressiveScanCheckpoint {

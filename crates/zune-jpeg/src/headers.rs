@@ -187,6 +187,7 @@ where
         }
         // Commit phase: only after the entire body parsed cleanly.
         for (dc_or_ac, index, table) in new_tables {
+            decoder.preserve_first_sos_tables(1 << (index + usize::from(dc_or_ac) * MAX_COMPONENTS));
             if dc_or_ac == 0 {
                 decoder.entropy_tables.dc_huffman[index] = Some(table);
             } else {
