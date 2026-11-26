@@ -811,6 +811,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        if self.options.strict_mode() && !all_required_components_seen {
+            return Err(DecodeErrors::FormatStatic("Missing baseline component scan"));
+        }
+
         if !all_components_in_first_scan && !matches!(output, McuDecodeOutput::Scaled(_)) {
             self.finish_baseline_decoding(progressive_mcus, mcu_width, output)?;
         }
@@ -1210,7 +1214,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             if err.is_recoverable_eof() {
                                 return Err(err);
                             }
-                            if self.stream.eof()? {
+                            if (!self.options.strict_mode() || stream.marker().is_none())
+                                && self.stream.eof()?
+                            {
                                 return Err(DecodeErrors::ExhaustedData);
                             }
                             return if self.options.strict_mode() {
@@ -1282,7 +1288,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.todo = self.todo.wrapping_sub(1);
 
             if self.todo == 0 {
-                let handled_restart = self.handle_rst_main_with_status(stream)?;
+                let handled_restart = self.consume_due_restart(stream)?;
                 if handled_restart && self.pending_dnl_height.is_none() {
                     // Coefficient buffers (`raw_coeff` and `progressive`)
                     // live on the decoder across `decode_into` calls, so
@@ -1296,34 +1302,33 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     });
                     self.checkpoint_scan(mcu_row, j + 1, ctx_pixels_written, dc_predictions)?;
                 }
-                if !handled_restart && stream.marker().is_some() {
-                    if matches!(stream.marker(), Some(Marker::DNL)) && j + 1 < mcu_width {
-                        return Err(DecodeErrors::FormatStatic(
-                            "DNL marker found before the end of an MCU row",
-                        ));
-                    }
-                    break;
+                if handled_restart || stream.marker().is_none() {
+                    continue;
                 }
-                continue;
+            } else {
+                let marker_ends_row = if B::marker_ends_data() {
+                    stream.bits_left() == 0 && stream.marker().is_some()
+                } else {
+                    matches!(stream.marker(), Some(Marker::DNL))
+                };
+                if !marker_ends_row {
+                    continue;
+                }
             }
 
-            if !B::marker_ends_data() && matches!(stream.marker(), Some(Marker::DNL)) {
-                if j + 1 < mcu_width {
-                    return Err(DecodeErrors::FormatStatic(
-                        "DNL marker found before the end of an MCU row",
-                    ));
-                }
-                break;
+            if j + 1 < mcu_width && matches!(stream.marker(), Some(Marker::DNL)) {
+                return Err(DecodeErrors::FormatStatic(
+                    "DNL marker found before the end of an MCU row",
+                ));
             }
-
-            if B::marker_ends_data() && stream.marker().is_some() && stream.bits_left() == 0 {
-                if matches!(stream.marker(), Some(Marker::DNL)) && j + 1 < mcu_width {
-                    return Err(DecodeErrors::FormatStatic(
-                        "DNL marker found before the end of an MCU row",
-                    ));
-                }
-                break;
+            if self.options.strict_mode() && (j + 1 < scan_du_width || !is_last_row)
+                && !matches!(stream.marker(), Some(Marker::DNL))
+            {
+                return Err(DecodeErrors::FormatStatic(
+                    "Marker before the final MCU of the scan",
+                ));
             }
+            break;
         }
 
         self.check_stream_marker_after_mcu_width(stream, is_last_row, mcu_row)
@@ -1384,6 +1389,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     fn check_stream_marker_after_mcu_width<B: BitStream>(
         &mut self, stream: &mut B, is_last_row: bool, mcu_row: usize
     ) -> Result<McuContinuation, DecodeErrors> {
+        self.check_marker_padding(stream)?;
         // After all interleaved components, that's an MCU
         // handle stream markers
         //
@@ -1428,7 +1434,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     | Marker::COM
                     | Marker::APP(_)
             );
-            if ends_scan && !is_last_row && bits_left > 0 {
+            if ends_scan && !is_last_row
+                && (bits_left > 0 || (self.options.strict_mode() && !B::marker_ends_data()))
+            {
+                return Ok(McuContinuation::Ok);
+            }
+            if *m == Marker::EOI && !is_last_row && self.options.strict_mode() {
                 return Ok(McuContinuation::Ok);
             }
             if *m == Marker::EOI {
@@ -1668,11 +1679,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
     }
 
+    pub(crate) fn check_marker_padding<B: BitStream>(&self, stream: &B) -> Result<(), DecodeErrors> {
+        if self.options.strict_mode() && stream.consumed_marker_padding() {
+            return Err(DecodeErrors::FormatStatic(
+                "Entropy-coded data ended at a marker before the scan was complete"
+            ));
+        }
+        Ok(())
+    }
+
     // handle RST markers.
     // No-op if not using restarts
     // this routine is shared with mcu_prog
     #[cold]
     pub(crate) fn handle_rst<B: BitStream>(&mut self, stream: &mut B) -> Result<(), DecodeErrors> {
+        self.check_marker_padding(stream)?;
         self.todo = self.restart_interval;
 
         if let Some(marker) = stream.marker() {

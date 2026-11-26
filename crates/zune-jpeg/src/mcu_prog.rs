@@ -437,6 +437,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        if marker == Marker::EOI && self.options.strict_mode()
+            && self.components.iter().any(|component| !component.progressive_dc_seen)
+        {
+            return Err(DecodeErrors::FormatStatic("Missing initial progressive DC scan"));
+        }
         self.reassemble_extended_xmp();
         self.finish_progressive_decoding(block, output, upsampler_scratch)
     }
@@ -510,7 +515,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.finish_progressive_partial(block, output, upsampler_scratch)?;
                 return Err(e);
             }
-            if self.stream.eof()? && self.scan_eof_is_error() {
+            if self.stream.eof()? && self.scan_eof_is_error()
+                && !(self.options.strict_mode() && stream.marker().is_some())
+            {
                 if fine_resume.is_some() {
                     self.invalidate_progressive_fine_checkpoint();
                 }
@@ -585,7 +592,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.discard_progressive_partial();
                 return Err(e);
             }
-            if self.stream.eof()? && self.scan_eof_is_error() {
+            if self.stream.eof()? && self.scan_eof_is_error()
+                && !(self.options.strict_mode() && stream.marker().is_some())
+            {
                 self.discard_progressive_partial();
                 return Err(DecodeErrors::ExhaustedData);
             }
@@ -833,7 +842,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.parse_dc_refine_interleaved(stream, buffer)?;
             }
         }
-        Ok(())
+        self.check_marker_padding(stream)
     }
 
     #[inline(always)]
@@ -878,8 +887,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         stream, dc_pred, k, dc_pos, require_real_dc,
                     )?;
 
-                    self.todo -= 1;
-                    self.handle_rst_main(stream)?;
+                    self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
                 }
             }
             self.checkpoint_progressive_dc_first_row::<B>(stream, i + 1)?;
@@ -908,8 +916,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 if let Some(dc_pred) = dc_pred_id {
                     stream.decode_prog_dc_refine(&mut self.stream, dc_pred)?;
-                    self.todo -= 1;
-                    self.handle_rst_main(stream)?;
+                    self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
                 }
             }
         }
@@ -952,8 +959,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                 }
 
-                self.todo -= 1;
-                self.handle_rst_main(stream)?;
+                self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
             }
         }
         Ok(())
@@ -986,8 +992,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let ac_table = B::get_ac_table(&mut self.entropy_tables, ac_pos)?;
                 stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data)?;
 
-                self.todo -= 1;
-                self.handle_rst_main(stream)?;
+                self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
             }
         }
         Ok(())
@@ -1033,8 +1038,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                     }
                 }
-                self.todo -= 1;
-                self.handle_rst_main(stream)?;
+                self.finish_progressive_mcu(stream, i + 1 < self.mcu_y || j + 1 < self.mcu_x)?;
             }
             self.checkpoint_progressive_dc_first_row::<B>(stream, i + 1)?;
         }
@@ -1058,6 +1062,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         )?;
         let seen = !stream.consumed_past_end() && !stream.consumed_marker_padding();
         if require_real_dc && !seen {
+            self.check_marker_padding(stream)?;
             return Err(DecodeErrors::ExhaustedData);
         }
         *value = decoded;
@@ -1097,42 +1102,38 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                     }
                 }
-                self.todo -= 1;
 
                 // Progressive does not record per-RST checkpoints —
                 // refine scans do read-modify-write on `buffer` and
                 // mid-scan resume would re-apply partial deltas. On
                 // EOF the decoder falls back to scan-start replay.
-                self.handle_rst_main(stream)?;
+                self.finish_progressive_mcu(stream, i + 1 < self.mcu_y || j + 1 < self.mcu_x)?;
             }
         }
         Ok(())
     }
 
-    /// Handle an RST marker mid-scan, if one is due. Used by the progressive
-    /// scan decoder, which does not record per-RST checkpoints and therefore
-    /// does not need to know whether a marker was actually consumed.
-    ///
-    /// The baseline decoder, which does checkpoint, calls
-    /// [`Self::handle_rst_main_with_status`] instead.
-    #[allow(clippy::used_underscore_binding)]
-    pub(crate) fn handle_rst_main<B: BitStream>(
-        &mut self, stream: &mut B,
+    fn finish_progressive_mcu<B: BitStream>(
+        &mut self, stream: &mut B, more_mcus: bool,
     ) -> Result<(), DecodeErrors> {
-        self.handle_rst_main_inner(stream).map(|_| ())
+        self.todo -= 1;
+        if self.todo == 0 {
+            let handled_restart = self.consume_due_restart(stream)?;
+            if more_mcus && self.options.strict_mode() && !handled_restart {
+                return Err(DecodeErrors::FormatStatic("Missing progressive restart marker"));
+            }
+        }
+        Ok(())
     }
 
-    fn handle_rst_main_inner<B: BitStream>(
+    /// Returns whether this MCU ended at a restart marker.
+    pub(crate) fn consume_due_restart<B: BitStream>(
         &mut self, stream: &mut B,
     ) -> Result<bool, DecodeErrors> {
-        if self.todo == 0 {
-            stream.refill(&mut self.stream)?;
-        }
+        debug_assert_eq!(self.todo, 0);
+        stream.refill(&mut self.stream)?;
 
-        let mut handled_restart = false;
-
-        if self.todo == 0
-            && self.restart_interval != 0
+        if self.restart_interval != 0
             && stream.marker().is_none()
             && !*stream.seen_eoi()
         {
@@ -1152,7 +1153,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             match marker {
                 Ok(marker) => {
                     let _end = self.stream.position()?;
-                    handled_restart = matches!(marker, Marker::RST(_));
                     *stream.marker() = Some(marker);
                     // NB some warnings may be false positives.
                     warn!(
@@ -1169,41 +1169,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
             }
         }
-        if self.todo == 0 {
-            // Lookahead skipped above (marker was already latched by the
-            // bitstream refill); inspect the latched marker so the RST
-            // status reflects what `handle_rst` is about to consume.
-            handled_restart |= matches!(stream.marker(), Some(Marker::RST(_)));
-            self.handle_rst(stream)?;
-        }
+        let handled_restart = matches!(stream.marker(), Some(Marker::RST(_)));
+        self.handle_rst(stream)?;
         Ok(handled_restart)
     }
 
-    /// Variant of [`Self::handle_rst_main`] used by the baseline scan decoder
-    /// to detect whether the consumed marker was actually an RST. Returns
-    /// `true` when `todo` had wrapped to 0 *and* a real RST marker was found
-    /// at the entropy-segment boundary, signalling a safe place to take a
-    /// resumability checkpoint. Returns `false` otherwise.
-    ///
-    /// Only baseline calls this; progressive uses the lighter
-    /// [`Self::handle_rst_main`] above so its per-MCU codegen stays
-    /// bit-identical to the pre-PR shape.
-    ///
-    /// Equivalent to the pre-refactor logic that inspected the latched
-    /// marker slot *after* `handle_rst_main` returned: RST consumption
-    /// empties that slot, so "slot is `None` or RST after" matches
-    /// "latched marker was RST before" in every reachable state. The
-    /// `restart_interval == 0` branch never sets `todo = 0` (the scan loop
-    /// uses `0x7fff_ffff` as the sentinel), so the one corner case where
-    /// the two formulations could disagree — `todo == 0`, no marker, no
-    /// interval — is unreachable.
-    pub(crate) fn handle_rst_main_with_status<B: BitStream>(
-        &mut self, stream: &mut B,
-    ) -> Result<bool, DecodeErrors> {
-        let was_due = self.todo == 0;
-        let handled_restart = self.handle_rst_main_inner(stream)?;
-        Ok(was_due && handled_restart)
-    }
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
