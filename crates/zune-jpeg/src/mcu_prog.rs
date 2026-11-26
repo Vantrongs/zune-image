@@ -447,15 +447,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn infer_progressive_scan_eof<B: BitStream>(&mut self, stream: &mut B) -> Result<bool, DecodeErrors> {
-        let at_eof = self.stream.eof()?;
         // Arithmetic byte reads report EOF directly. A format error after the
         // last available byte can therefore be conclusive even without a marker.
-        if !self.scan_eof_is_error()
-            || (self.options.strict_mode() && (self.is_arithmetic || stream.marker().is_some()))
-        {
+        if self.options.strict_mode() && (self.is_arithmetic || stream.marker().is_some()) {
             return Ok(false);
         }
-        Ok(at_eof)
+        Ok(self.stream.eof()? && self.scan_eof_is_error())
     }
 
     fn decode_progressive_scan<B: BitStream>(

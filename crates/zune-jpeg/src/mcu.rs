@@ -1700,7 +1700,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // Found a marker
             // Read stream and see what marker is stored there
             match marker {
-                Marker::RST(_) => {
+                Marker::RST(number) => {
+                    if self.options.strict_mode() && *number != self.next_restart {
+                        return Err(DecodeErrors::FormatStatic("Out-of-sequence restart marker"));
+                    }
+                    self.next_restart = (*number + 1) % 8;
                     // reset stream
                     stream.reset();
                     B::reset_arith_tables(&mut self.entropy_tables);

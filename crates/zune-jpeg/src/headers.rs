@@ -624,6 +624,12 @@ pub(crate) fn parse_sos<T: ZByteReaderTrait>(
                 )));
             }
 
+            if image.options.strict_mode() && !image.is_progressive
+                && image.baseline_component_seen(usize::from(j))
+            {
+                return Err(DecodeErrors::FormatStatic("Repeated sequential component scan"));
+            }
+
             huff_assignments.push((usize::from(j), y));
             z_order[i as usize] = j as usize;
 
@@ -700,6 +706,7 @@ pub(crate) fn parse_sos<T: ZByteReaderTrait>(
         // component's scan, shifting every later restart boundary. In a non-interleaved file
         // each component is its own scan (ITU-T.81 A.2.1), so the leaked remainder misplaces
         // RST markers for the remaining components.
+        image.next_restart = 0;
         if image.restart_interval != 0 {
             image.todo = image.restart_interval;
         }

@@ -201,6 +201,7 @@ pub(crate) struct ProgressiveFineCheckpoint {
 /// SOS fields restored before replaying scan data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SosParamsSnapshot {
+    pub(crate) next_restart:    u8,
     pub(crate) z_order:         [usize; MAX_COMPONENTS],
     pub(crate) num_scans:       u8,
     pub(crate) scan_subsampled: bool,
@@ -382,6 +383,7 @@ pub struct JpegDecoder<T> {
     pub(crate) z_order:          [usize; MAX_COMPONENTS],
     /// restart markers
     pub(crate) restart_interval: usize,
+    pub(crate) next_restart:     u8,
     pub(crate) todo:             usize,
     // decoder options
     pub(crate) options:          DecoderOptions,
@@ -1851,6 +1853,7 @@ where
 
     fn capture_sos_params(&self) -> SosParamsSnapshot {
         SosParamsSnapshot {
+            next_restart:    self.next_restart,
             z_order:         self.z_order,
             num_scans:       self.num_scans,
             scan_subsampled: self.scan_subsampled,
@@ -1976,6 +1979,10 @@ where
             }
         }
         state.baseline_components_seen[..component_count].iter().all(|seen| *seen)
+    }
+
+    pub(crate) fn baseline_component_seen(&self, component: usize) -> bool {
+        self.scan_state.as_ref().is_some_and(|state| state.baseline_components_seen[component])
     }
 
     pub(crate) fn baseline_components_complete(&self) -> bool {
@@ -2208,6 +2215,7 @@ where
             is_jfif:                     false,
             z_order:                     [0; MAX_COMPONENTS],
             restart_interval:            0,
+            next_restart:                0,
             todo:                        0x7fff_ffff,
             options:                     options,
             cancel:                      None,
@@ -3574,6 +3582,7 @@ where
                 },
                 |view| view.sos_snapshot
             );
+            self.next_restart = resume_sos_snapshot.next_restart;
             self.z_order = resume_sos_snapshot.z_order;
             self.num_scans = resume_sos_snapshot.num_scans;
             self.scan_subsampled = resume_sos_snapshot.scan_subsampled;

@@ -806,3 +806,62 @@ fn strict_arithmetic_ac_overrun_at_eof() {
         }
     }
 }
+
+#[cfg(all(feature = "std", feature = "arith"))]
+#[test]
+fn strict_arithmetic_error_survives_fallible_eof_probe() {
+    use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+
+    struct Input<'a>(Cursor<&'a [u8]>);
+    impl Read for Input<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() == self.0.get_ref().len() as u64 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.0.read(buf)
+        }
+    }
+    impl Seek for Input<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    let valid = include_bytes!("images/progressive-arith-control.jpg");
+    let entropy = scan_data(valid)[1].clone();
+    let mut input = valid[..entropy.end].to_vec();
+    input[entropy.start - 2] = 1;
+    input.push(1);
+    for incremental in [false, true] {
+        let reader = BufReader::new(Input(Cursor::new(&input)));
+        let options = DecoderOptions::default().set_strict_mode(true);
+        let mut decoder = JpegDecoder::new_with_options(reader, options);
+        decoder.set_incremental_mode(incremental);
+        let err = decoder.decode().unwrap_err();
+        assert!(matches!(err, DecodeErrors::FormatStatic("Invalid progressive AC code")), "{err:?}");
+    }
+}
+
+#[test]
+fn strict_restart_sequence() {
+    for data in [
+        include_bytes!("../../../test-images/jpeg/restart_cross_row_128x128.jpg").as_slice(),
+        include_bytes!("../../../test-images/jpeg/progressive_restart_420.jpg").as_slice()
+    ] {
+        assert_strict_completion(data, true);
+        for rst in [0xd0, 0xd7] {
+            let pos = data.windows(2).position(|pair| pair == [0xff, rst]).unwrap();
+            let mut bad = data.to_vec();
+            bad[pos + 1] = if rst == 0xd7 { 0xd0 } else { 0xd1 };
+            assert_strict_completion(&bad, false);
+            decode_luma(&bad, false).unwrap();
+        }
+    }
+}
+
+#[test]
+fn strict_sequential_component_cannot_appear_in_two_scans() {
+    let data = one_mcu(&[(1, 1); 3], &[&[1], &[1], &[2], &[3]]);
+    assert_strict_completion(&data, false);
+    decode_luma(&data, false).unwrap();
+}
