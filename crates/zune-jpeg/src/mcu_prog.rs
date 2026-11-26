@@ -406,6 +406,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                 }
                 Marker::RST(_n) => {
+                    if self.options.strict_mode() {
+                        return Err(DecodeErrors::FormatStatic(
+                            "Unexpected restart marker outside restart interval",
+                        ));
+                    }
                     self.handle_rst(&mut stream)?;
                 }
                 _ => {
