@@ -772,3 +772,37 @@ fn strict_arithmetic_ac_band_must_include_the_coded_coefficient() {
     assert_strict_completion(&narrow, false);
     assert_eq!(decode_luma(&narrow, false).unwrap().len(), 64);
 }
+
+#[cfg(feature = "arith")]
+#[test]
+fn strict_arithmetic_ac_overrun_at_eof() {
+    let valid = include_bytes!("images/progressive-arith-control.jpg");
+    let entropy = scan_data(valid)[1].clone();
+    let mut input = valid[..entropy.end].to_vec();
+    input[entropy.start - 2] = 1; // Se
+    input.extend([0x01, 0xff, 0xd9]);
+
+    for cutoff in [entropy.end, entropy.end + 1, input.len()] {
+        let data = &input[..cutoff];
+        for incremental in [false, true] {
+            let options = DecoderOptions::default().set_strict_mode(true);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+            decoder.set_incremental_mode(incremental);
+            let err = decoder.decode().unwrap_err();
+            if cutoff == entropy.end {
+                assert!(err.is_recoverable_eof(), "incremental={incremental}: {err:?}");
+            } else {
+                assert!(
+                    matches!(err, DecodeErrors::FormatStatic("Invalid progressive AC code")),
+                    "incremental={incremental}, cutoff={cutoff}: {err:?}"
+                );
+            }
+        }
+        let raw = strict_raw_rows(data);
+        if cutoff == entropy.end {
+            assert_eq!(raw.unwrap(), RawImcuRowStatus::NeedMoreInput);
+        } else {
+            assert!(matches!(raw, Err(DecodeErrors::FormatStatic("Invalid progressive AC code"))), "{raw:?}");
+        }
+    }
+}

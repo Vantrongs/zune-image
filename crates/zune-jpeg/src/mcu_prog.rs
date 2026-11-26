@@ -437,6 +437,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.finish_progressive_decoding(block, output, upsampler_scratch)
     }
 
+    fn infer_progressive_scan_eof<B: BitStream>(&mut self, stream: &mut B) -> Result<bool, DecodeErrors> {
+        let at_eof = self.stream.eof()?;
+        // Arithmetic byte reads report EOF directly. A format error after the
+        // last available byte can therefore be conclusive even without a marker.
+        if !self.scan_eof_is_error()
+            || (self.options.strict_mode() && (self.is_arithmetic || stream.marker().is_some()))
+        {
+            return Ok(false);
+        }
+        Ok(at_eof)
+    }
+
     fn decode_progressive_scan<B: BitStream>(
         &mut self, stream: &mut B, block: &mut [Vec<i16>; MAX_COMPONENTS],
         scan_block: &mut [Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
@@ -506,10 +518,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.finish_progressive_partial(block, output, upsampler_scratch)?;
                 return Err(e);
             }
-            if self.scan_eof_is_error()
-                && (!self.options.strict_mode() || stream.marker().is_none())
-                && self.stream.eof()?
-            {
+            if self.infer_progressive_scan_eof(stream)? {
                 if fine_resume.is_some() {
                     self.invalidate_progressive_fine_checkpoint();
                 }
@@ -584,10 +593,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.discard_progressive_partial();
                 return Err(e);
             }
-            if self.scan_eof_is_error()
-                && (!self.options.strict_mode() || stream.marker().is_none())
-                && self.stream.eof()?
-            {
+            if self.infer_progressive_scan_eof(stream)? {
                 self.discard_progressive_partial();
                 return Err(DecodeErrors::ExhaustedData);
             }
