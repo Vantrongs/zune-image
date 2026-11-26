@@ -98,7 +98,7 @@ impl HuffmanTable {
     /// Create a new huffman tables with values that aren't fixed
     /// used by fill_mjpeg_tables
     pub fn new_unfilled(
-        codes: &[u8; 17], values: &[u8], is_dc: bool, _is_progressive: bool
+        codes: &[u8; 17], values: &[u8], is_dc: bool
     ) -> Result<HuffmanTable, DecodeErrors> {
         Ok(HuffmanDefinition::new(*codes, values, is_dc.then_some(15))?.expand())
     }

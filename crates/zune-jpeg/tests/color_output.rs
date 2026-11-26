@@ -199,3 +199,27 @@ fn generic_upsampling_preserves_delayed_boundary_rows() {
         "delayed MCU-boundary rows differ by {delayed_max}"
     );
 }
+
+#[test]
+fn strict_interleaved_440_luma_matches_y() {
+    let data = include_bytes!("images/interleaved-440.jpg").as_slice();
+    let decoder = |space| {
+        let options = DecoderOptions::default().set_strict_mode(true).jpeg_set_out_colorspace(space);
+        JpegDecoder::new_with_options(ZCursor::new(data), options)
+    };
+    let expected: Vec<_> = decoder(ColorSpace::YCbCr).decode().unwrap()
+        .chunks_exact(3).map(|pixel| pixel[0]).collect();
+    assert_eq!(decoder(ColorSpace::Luma).decode().unwrap(), expected);
+    let mut pixels = vec![0; expected.len()];
+    decoder(ColorSpace::Luma).decode_into(&mut pixels).unwrap();
+    assert_eq!(pixels, expected);
+}
+
+#[test]
+fn grouped_baseline_scan_matches_interleaved() {
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let decode = |bytes| JpegDecoder::new_with_options(ZCursor::new(bytes), options).decode().unwrap();
+    let grouped = include_bytes!("images/grouped-440.jpg").as_slice();
+    let interleaved = include_bytes!("images/interleaved-440.jpg").as_slice();
+    assert_eq!(decode(grouped), decode(interleaved));
+}

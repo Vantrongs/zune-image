@@ -1918,8 +1918,14 @@ where
     }
 
     pub(crate) fn capture_checkpoint_header_state(&mut self) -> ScanHeaderStateSnapshot {
-        self.preserve_first_sos_tables(u8::MAX);
-        self.capture_scan_header_state(true)
+        let checkpoint = self.capture_scan_header_state(true);
+        if let Some(state) = &mut self.scan_state {
+            let first = &mut state.header_snapshot;
+            if first.entropy_tables.is_none() && first.huffman_slots != 0 {
+                first.entropy_tables.clone_from(&checkpoint.entropy_tables);
+            }
+        }
+        checkpoint
     }
 
     fn enter_scan_state(&mut self) -> Result<(), DecodeErrors> {

@@ -10,7 +10,7 @@ use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::errors::DecodeErrors;
-use zune_jpeg::{JpegDecoder, RawImcuRowStatus};
+use zune_jpeg::{JpegDecoder, RawImcuRowStatus, ScanlineReadStatus};
 
 #[test]
 fn eof() {
@@ -417,9 +417,8 @@ fn scan_data(data: &[u8]) -> Vec<core::ops::Range<usize>> {
     scans
 }
 
-/// Whether every raw iMCU row decodes, as a caller that keeps no pixels checks a file.
-fn raw_rows_complete(data: &[u8], strict: bool) -> bool {
-    let options = DecoderOptions::default().set_strict_mode(strict);
+fn strict_raw_rows(data: &[u8]) -> Result<RawImcuRowStatus, DecodeErrors> {
+    let options = DecoderOptions::default().set_strict_mode(true);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
     decoder.decode_headers().unwrap();
     let mut raw = decoder.raw_output();
@@ -434,8 +433,7 @@ fn raw_rows_complete(data: &[u8], strict: bool) -> bool {
         let mut planes: Vec<&mut [u8]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
         match raw.decode_next_imcu_row(&mut planes, &strides) {
             Ok(RawImcuRowStatus::RowReady { .. }) => {}
-            Ok(RawImcuRowStatus::Complete) => return true,
-            Ok(_) | Err(_) => return false
+            terminal => return terminal
         }
     }
 }
@@ -461,7 +459,7 @@ fn scan_cut_short_by_eoi() {
         if let Err(e) = decode(data, true) {
             failures.push(format!("{name}: whole: strict: {e:?}"));
         }
-        if !raw_rows_complete(data, true) {
+        if !matches!(strict_raw_rows(data), Ok(RawImcuRowStatus::Complete)) {
             failures.push(format!("{name}: whole: strict raw rows failed"));
         }
         for (k, scan) in scan_data(data).into_iter().enumerate() {
@@ -476,16 +474,91 @@ fn scan_cut_short_by_eoi() {
                 if let Err(e) = decode(&broken, false) {
                     failures.push(format!("{case}: lenient: {e:?}"));
                 }
-                if decode(&broken, true).is_ok() {
-                    failures.push(format!("{case}: strict: accepted"));
+                if !matches!(decode(&broken, true), Err(e) if !e.is_recoverable_eof()) {
+                    failures.push(format!("{case}: strict: expected terminal error"));
                 }
-                if raw_rows_complete(&broken, true) {
-                    failures.push(format!("{case}: strict raw rows: accepted"));
+                if !matches!(strict_raw_rows(&broken), Err(e) if !e.is_recoverable_eof()) {
+                    failures.push(format!("{case}: strict raw rows: expected terminal error"));
+                }
+                if name.starts_with("progressive")
+                    && !matches!(strict_raw_rows(&data[..cut]), Ok(RawImcuRowStatus::NeedMoreInput))
+                {
+                    failures.push(format!("{case}: truncated raw rows: expected more input"));
                 }
             }
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+fn assert_strict_completion(data: &[u8], complete: bool) {
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let packed = JpegDecoder::new_with_options(ZCursor::new(data), options).decode();
+    let raw = strict_raw_rows(data);
+    if complete {
+        packed.unwrap();
+        assert_eq!(raw.unwrap(), RawImcuRowStatus::Complete);
+    } else {
+        assert!(matches!(packed, Err(DecodeErrors::FormatStatic(_))), "{:?}", packed.err());
+        assert!(matches!(raw, Err(DecodeErrors::FormatStatic(_))), "{raw:?}");
+    }
+}
+
+#[test]
+fn strict_progressive_scanlines_suspend_only_before_the_marker() {
+    let data = progression(1, &[(&[1], 0, 0, 0, 0)]);
+    let entropy = scan_data(&data)[0].clone();
+    let mut input = data[..entropy.start + 1].to_vec();
+    let options = DecoderOptions::default().set_strict_mode(true);
+    for closed in [false, true] {
+        if closed {
+            input.extend([0xff, 0xd9]);
+        }
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&input), options);
+        let mut scanlines = decoder.scanline_output();
+        scanlines.start().unwrap();
+        let result = scanlines.skip_scanlines(1);
+        if closed {
+            assert!(matches!(result, Err(e) if !e.is_recoverable_eof()));
+        } else {
+            assert_eq!(result.unwrap(), ScanlineReadStatus::NeedMoreInput);
+        }
+    }
+}
+
+#[test]
+fn strict_completion_requires_every_component() {
+    let sampling: Sampling = &[(1, 1); 3];
+    for (complete, ids) in [(false, &[1, 2][..]), (true, &[1, 2, 3][..])] {
+        let scans: Vec<_> = ids.iter().map(core::slice::from_ref).collect();
+        assert_strict_completion(&one_mcu(sampling, &scans), complete);
+        assert_strict_completion(&progression(3, &[(ids, 0, 0, 0, 0)]), complete);
+    }
+}
+
+#[test]
+fn strict_completion_checks_the_last_mcu_of_each_scan() {
+    // Four two-bit blocks fill one byte. In the restart case the interval
+    // ends at EOI. In the multi-scan case the next SOS follows the byte.
+    for restart in [false, true] {
+        let mut data = if restart {
+            one_mcu(&[(1, 1)], &[&[1]])
+        } else {
+            one_mcu(&[(1, 1); 3], &[&[1], &[2], &[3]])
+        };
+        for range in scan_data(&data) {
+            data[range.start] = 0;
+        }
+        if restart {
+            let sos = data.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+            data.splice(sos..sos, [0xff, 0xdd, 0, 4, 0, 4]);
+        }
+        let sof = data.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+        for width in [32, 40] {
+            data[sof + 8] = width;
+            assert_strict_completion(&data, width == 32);
+        }
+    }
 }
 
 /// A scan of a progressive frame: component ids, Ss, Se, Ah, Al.

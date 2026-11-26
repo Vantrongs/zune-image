@@ -274,7 +274,6 @@ pub(crate) fn setup_component_params<T: ZByteReaderTrait>(
     // AVI1 marker) may omit the standard Huffman tables.
     if img.is_mjpeg || (img.info.sof.is_sequential_dct() && !img.is_arithmetic) {
         fill_default_mjpeg_tables(
-            img.is_progressive,
             &mut img.entropy_tables.dc_huffman,
             &mut img.entropy_tables.ac_huffman
         );
@@ -359,9 +358,9 @@ mod abbreviated_tests {
         let mut ac = dc.clone();
         let mut counts = [0; 17];
         counts[1] = 1;
-        dc[0] = Some(HuffmanTable::new_unfilled(&counts, &[7], true, false).unwrap());
-        ac[1] = Some(HuffmanTable::new_unfilled(&counts, &[0], false, false).unwrap());
-        fill_default_mjpeg_tables(false, &mut dc, &mut ac);
+        dc[0] = Some(HuffmanTable::new_unfilled(&counts, &[7], true).unwrap());
+        ac[1] = Some(HuffmanTable::new_unfilled(&counts, &[0], false).unwrap());
+        fill_default_mjpeg_tables(&mut dc, &mut ac);
         assert_eq!(dc[0].as_ref().unwrap().values[0], 7);
         assert_eq!(ac[1].as_ref().unwrap().values[0], 0);
         assert!(dc[1].is_some() && ac[0].is_some());
@@ -378,7 +377,7 @@ mod abbreviated_tests {
 //  segment to them, or else the decoder won't have any idea how to decompress the data.
 //  The exact table necessary is given in the OpenDML spec.""
 pub fn fill_default_mjpeg_tables(
-    is_progressive: bool, dc_huffman_tables: &mut [Option<HuffmanTable>],
+    dc_huffman_tables: &mut [Option<HuffmanTable>],
     ac_huffman_tables: &mut [Option<HuffmanTable>]
 ) {
     // Section K.3.3
@@ -395,8 +394,7 @@ pub fn fill_default_mjpeg_tables(
                 &[
                     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B
                 ],
-                true,
-                is_progressive
+                true
             )
             .unwrap()
         );
@@ -412,8 +410,7 @@ pub fn fill_default_mjpeg_tables(
                 &[
                     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B
                 ],
-                true,
-                is_progressive
+                true
             )
             .unwrap()
         );
@@ -441,8 +438,7 @@ pub fn fill_default_mjpeg_tables(
                     0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4,
                     0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA
                 ],
-                false,
-                is_progressive
+                false
             )
             .unwrap()
         );
@@ -470,8 +466,7 @@ pub fn fill_default_mjpeg_tables(
                     0xDA, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4,
                     0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA
                 ],
-                false,
-                is_progressive
+                false
             )
             .unwrap()
         );
