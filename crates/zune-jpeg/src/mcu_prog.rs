@@ -446,6 +446,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.finish_progressive_decoding(block, output, upsampler_scratch)
     }
 
+    fn infer_progressive_scan_eof<B: BitStream>(&mut self, stream: &mut B) -> Result<bool, DecodeErrors> {
+        let at_eof = self.stream.eof()?;
+        // Arithmetic byte reads report EOF directly. A format error after the
+        // last available byte can therefore be conclusive even without a marker.
+        if !self.scan_eof_is_error()
+            || (self.options.strict_mode() && (self.is_arithmetic || stream.marker().is_some()))
+        {
+            return Ok(false);
+        }
+        Ok(at_eof)
+    }
+
     fn decode_progressive_scan<B: BitStream>(
         &mut self, stream: &mut B, block: &mut [Vec<i16>; MAX_COMPONENTS],
         scan_block: &mut [Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
@@ -515,9 +527,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.finish_progressive_partial(block, output, upsampler_scratch)?;
                 return Err(e);
             }
-            if self.stream.eof()? && self.scan_eof_is_error()
-                && !(self.options.strict_mode() && stream.marker().is_some())
-            {
+            if self.infer_progressive_scan_eof(stream)? {
                 if fine_resume.is_some() {
                     self.invalidate_progressive_fine_checkpoint();
                 }
@@ -592,9 +602,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.discard_progressive_partial();
                 return Err(e);
             }
-            if self.stream.eof()? && self.scan_eof_is_error()
-                && !(self.options.strict_mode() && stream.marker().is_some())
-            {
+            if self.infer_progressive_scan_eof(stream)? {
                 self.discard_progressive_partial();
                 return Err(DecodeErrors::ExhaustedData);
             }
@@ -953,8 +961,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                     let ac_table = B::get_ac_table(&mut self.entropy_tables, ac_pos)?;
                     if !stream.decode_mcu_ac_first(&mut self.stream, ac_table, data)? {
-                        // Arithmetic bad-code termination is scan-wide, matching
-                        // libjpeg's no-op handling for the remaining MCUs.
+                        if self.options.strict_mode() {
+                            return Err(DecodeErrors::FormatStatic("Invalid progressive AC code"));
+                        }
                         return Ok(());
                     }
                 }
@@ -2417,25 +2426,25 @@ mod tests {
                 assert_eq!(usize::from(data[params + 1]), expected_band, "{name}");
                 assert_eq!(data[params + 2], 0, "{name}: Ah/Al must be zero");
             }
-            for strict in [false, true] {
-                let options = DecoderOptions::default().set_strict_mode(strict);
-                let mut direct = JpegDecoder::new_with_options(ZCursor::new(data), options);
-                direct.decode().unwrap();
-                let reference = direct.progressive_mcus_buffer[0].clone();
-                assert_eq!(reference.len(), 16 * 64, "{name}");
-                assert_eq!(coefficient_hash(&reference), LIBJPEG_COEFFICIENT_HASH, "{name}");
-                for (block, natural_index, expected) in [
-                    (0, 0, 775),
-                    (0, 1, 224),
-                    (0, 8, 224),
-                    (0, 16, -18),
-                    (0, 61, 30),
-                    (0, 63, 24),
-                    (15, 63, 24)
-                ] {
-                    assert_eq!(reference[block * 64 + natural_index], expected, "{name}");
-                }
+            let options = DecoderOptions::default().set_strict_mode(false);
+            let mut direct = JpegDecoder::new_with_options(ZCursor::new(data), options);
+            direct.decode().unwrap();
+            let reference = direct.progressive_mcus_buffer[0].clone();
+            assert_eq!(reference.len(), 16 * 64, "{name}");
+            assert_eq!(coefficient_hash(&reference), LIBJPEG_COEFFICIENT_HASH, "{name}");
+            for (block, natural_index, expected) in [
+                (0, 0, 775),
+                (0, 1, 224),
+                (0, 8, 224),
+                (0, 16, -18),
+                (0, 61, 30),
+                (0, 63, 24),
+                (15, 63, 24)
+            ] {
+                assert_eq!(reference[block * 64 + natural_index], expected, "{name}");
+            }
 
+            for strict in [false, true] {
                 for (scan_index, next_sos) in sos_offsets
                     .iter()
                     .skip(1)
@@ -2450,6 +2459,13 @@ mod tests {
                         JpegDecoder::new_with_options(ZCursor::new(&data[..visible]), options);
                     decoder.set_incremental_mode(true);
                     let result = decoder.decode();
+                    // djpeg -strict reports a bad code at scan 3 in ascending
+                    // order and scan 6 in descending order (including the DC scan).
+                    if strict && scan_count == if reverse { 6 } else { 3 } {
+                        assert!(!result.unwrap_err().is_recoverable_eof());
+                        assert_eq!(decoder.decoded_scans(), Some(scan_count - 1));
+                        break;
+                    }
                     if scan_count == 64 {
                         result.unwrap();
                     } else {

@@ -758,3 +758,51 @@ fn strict_progressive_restart_before_remaining_mcus() {
         }
     }
 }
+
+#[cfg(feature = "arith")]
+#[test]
+fn strict_arithmetic_ac_band_must_include_the_coded_coefficient() {
+    // cjpeg encoded an 8x8 vertical grayscale ramp. AC coefficient 1 is
+    // zero and coefficient 2 is nonzero in its second scan.
+    let valid = include_bytes!("images/progressive-arith-control.jpg");
+    assert_strict_completion(valid, true);
+    let mut narrow = valid.to_vec();
+    let entropy_start = scan_data(valid)[1].start;
+    narrow[entropy_start - 2] = 1; // Se
+    assert_strict_completion(&narrow, false);
+    assert_eq!(decode_luma(&narrow, false).unwrap().len(), 64);
+}
+
+#[cfg(feature = "arith")]
+#[test]
+fn strict_arithmetic_ac_overrun_at_eof() {
+    let valid = include_bytes!("images/progressive-arith-control.jpg");
+    let entropy = scan_data(valid)[1].clone();
+    let mut input = valid[..entropy.end].to_vec();
+    input[entropy.start - 2] = 1; // Se
+    input.extend([0x01, 0xff, 0xd9]);
+
+    for cutoff in [entropy.end, entropy.end + 1, input.len()] {
+        let data = &input[..cutoff];
+        for incremental in [false, true] {
+            let options = DecoderOptions::default().set_strict_mode(true);
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+            decoder.set_incremental_mode(incremental);
+            let err = decoder.decode().unwrap_err();
+            if cutoff == entropy.end {
+                assert!(err.is_recoverable_eof(), "incremental={incremental}: {err:?}");
+            } else {
+                assert!(
+                    matches!(err, DecodeErrors::FormatStatic("Invalid progressive AC code")),
+                    "incremental={incremental}, cutoff={cutoff}: {err:?}"
+                );
+            }
+        }
+        let raw = strict_raw_rows(data);
+        if cutoff == entropy.end {
+            assert_eq!(raw.unwrap(), RawImcuRowStatus::NeedMoreInput);
+        } else {
+            assert!(matches!(raw, Err(DecodeErrors::FormatStatic("Invalid progressive AC code"))), "{raw:?}");
+        }
+    }
+}
