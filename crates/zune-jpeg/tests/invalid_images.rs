@@ -865,3 +865,12 @@ fn strict_sequential_component_cannot_appear_in_two_scans() {
     assert_strict_completion(&data, false);
     decode_luma(&data, false).unwrap();
 }
+
+#[test]
+fn strict_grouped_422_matches_single_scan() {
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let decode = |bytes| JpegDecoder::new_with_options(ZCursor::new(bytes), options).decode().unwrap();
+    let grouped = include_bytes!("images/grouped-422.jpg").as_slice();
+    let interleaved = include_bytes!("images/interleaved-422.jpg").as_slice();
+    assert_eq!(decode(grouped), decode(interleaved));
+}

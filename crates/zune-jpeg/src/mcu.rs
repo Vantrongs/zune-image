@@ -135,16 +135,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             && (self.info.sample_ratio == SampleRatios::V
                 || self.info.sample_ratio == SampleRatios::HV)
         {
-            // For a specific set of images, e.g interleaved,
-            // when converting from YcbCr to grayscale, we need to
-            // take into account mcu height since the MCU decoding needs to take
-            // it into account for padding purposes and the post processor
-            // parses two rows per mcu width.
-            //
-            // set coeff to be 2 to ensure that we increment two rows
-            // for every mcu processed also
-            mcu_height *= self.v_max;
-            mcu_height /= self.h_max;
+            // Output contains two block rows per coded MCU row.
             self.coeff = 2;
         }
 
@@ -299,15 +290,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
             let scan_components = self.z_order;
             let scan_component_count = usize::from(self.num_scans);
-            let scan_mcu_height = if all_components_in_first_scan {
-                mcu_height
+            let single_component_scan = !all_components_in_first_scan && scan_component_count == 1;
+            let (scan_mcu_width, scan_mcu_height) = if single_component_scan {
+                let component = &self.components[scan_components[0]];
+                (
+                    (width * component.horizontal_sample).div_ceil(self.h_max * 8),
+                    (usize::from(self.info.height) * component.vertical_sample).div_ceil(self.v_max * 8)
+                )
             } else {
-                let component_index = self.z_order.first().copied().unwrap_or(0);
-                if let Some(component) = self.components.get(component_index) {
-                    (self.info.height as usize * component.vertical_sample).div_ceil(self.v_max * 8)
-                } else {
-                    mcu_height
-                }
+                (mcu_width, mcu_height)
             };
 
             trace!(
@@ -315,14 +306,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 &self.z_order[..usize::from(self.num_scans)]
             );
 
-            trace!("Decoding MCU width: {mcu_width}, height: {scan_mcu_height}");
+            trace!("Decoding MCU width: {scan_mcu_width}, height: {scan_mcu_height}");
 
             let scan_start_row = resume_row;
             let scan_start_col = resume_col;
             resume_row = 0;
             resume_col = 0;
 
-            let mut cancel = self.cancel_debounced(mcu_width);
+            let mut cancel = self.cancel_debounced(scan_mcu_width);
             for i in scan_start_row..scan_mcu_height {
                 let start_col = if i == scan_start_row { scan_start_col } else { 0 };
                 if cancel.is_cancelled() {
@@ -389,7 +380,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 let terminate_result = {
                     let mut mcu_width_context = McuWidthContext {
-                        mcu_width,
+                        mcu_width: scan_mcu_width,
                         mcu_row: i,
                         start_col,
                         pixels_written,
@@ -980,10 +971,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     continue 'component;
                 }
 
-                // step is the number of coefficients in one stripe of MCUs of this component,
-                // the size of its `raw_coeff`. It is not `block.len() / mcu_height`: for
-                // grayscale output of a vertically sampled image the scan buffers are sized
-                // for twice as many MCU rows (`self.coeff = 2`), while there are `mcu_y` stripes.
                 let step = component.width_stride * component.vertical_sample * 8;
 
                 // where we will be reading our pixels from.
@@ -1041,10 +1028,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         result
     }
 
-    fn decode_mcu_width<const PROGRESSIVE: bool, B: BitStream>(
+    fn decode_mcu_width<const BUFFERED: bool, B: BitStream>(
         &mut self, context: &mut McuWidthContext<'_, B>
     ) -> Result<McuContinuation, DecodeErrors> {
-        let is_one_by_one = !self.scan_subsampled;
+        let is_one_by_one = !self.scan_subsampled || self.num_scans == 1;
 
         // The definition of MCU depends on the sampling factor of involved scans. When components
         // have different factors then each Minimal-Coding-Unit is the least common multiple such
@@ -1056,9 +1043,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // We statically specialize on this to improve code generation of the common case a little
         // bit. We could also special case common sub-sampling cases but be mindful of code bloat.
         if is_one_by_one {
-            self.inner_decode_mcu_width::<PROGRESSIVE, false, B>(context)
+            self.inner_decode_mcu_width::<BUFFERED, false, B>(context)
         } else {
-            self.inner_decode_mcu_width::<PROGRESSIVE, true, B>(context)
+            self.inner_decode_mcu_width::<BUFFERED, true, B>(context)
         }
     }
 
@@ -1068,7 +1055,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     // when `not SAMPLED` then the inner loop has exactly one iteration per component in
     // the scan. The difference was ~1% or a bit more.
     #[allow(clippy::too_many_lines)]
-    fn inner_decode_mcu_width<const PROGRESSIVE: bool, const SAMPLED: bool, B: BitStream>(
+    fn inner_decode_mcu_width<const BUFFERED: bool, const SAMPLED: bool, B: BitStream>(
         &mut self, context: &mut McuWidthContext<'_, B>
     ) -> Result<McuContinuation, DecodeErrors> {
         // Destructure the context into local bindings up front. Reading the
@@ -1095,29 +1082,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // coefficient data which was written into `tmp`.
         let mut clobber_more_than_4x4 = true;
 
-        // For non-interleaved scans (PROGRESSIVE=true), each scan contains a single component
-        // and we iterate over that component's actual data unit count, not the interleaved MCU
-        // width multiplied by sampling factor.
-        let mut scan_du_width = if PROGRESSIVE {
-            let k = z_scans[0];
-            let comp = &self.components[k];
-            // Calculate actual data units for this component: ceil(width / (8 * subsampling_ratio))
-            (self.info.width as usize * comp.horizontal_sample).div_ceil(self.h_max * 8)
-        } else {
-            mcu_width
-        };
-        // In malformed scans that list multiple components, clamp to the smallest row capacity
-        // to avoid writing past the row buffer.
-        if PROGRESSIVE && z_scans.len() > 1 {
-            let min_du = z_scans
-                .iter()
-                .map(|&k| self.components[k].width_stride / 8)
-                .min()
-                .unwrap_or(0);
-            scan_du_width = scan_du_width.min(min_du);
-        }
-
-        for j in start_col..scan_du_width {
+        for j in start_col..mcu_width {
             // iterate over components
             for &k in z_scans {
                 // we made this loop body massive due to several different paths that depend on
@@ -1134,10 +1099,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 )?;
 
                 let qt_table = &component.quantization_table;
-                let channel = if PROGRESSIVE {
+                let horizontal = if SAMPLED { component.horizontal_sample } else { 1 };
+                let vertical = if SAMPLED { component.vertical_sample } else { 1 };
+                let channel = if BUFFERED {
                     let offset = mcu_row
                         .checked_mul(component.width_stride)
-                        .and_then(|x| x.checked_mul(8))
+                        .and_then(|x| x.checked_mul(8 * vertical))
                         .ok_or(DecodeErrors::FormatStatic("Overflow"))?;
                     // Small stopgap for https://github.com/etemesi254/zune-image/issues/362
                     if offset >= progressive[k].len() {
@@ -1156,17 +1123,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 //
                 // Turn the bounds into a compile time constant for a common special case. This
                 // allows the compiler to unroll the loop and then do a bunch of interleaving.
-                //
-                // For PROGRESSIVE (non-interleaved), we iterate data units directly so
-                // h_samp/v_samp loops run exactly once.
-                let v_step =
-                    if SAMPLED && !PROGRESSIVE { 0..component.vertical_sample } else { 0..1 };
 
-                for v_samp in v_step {
-                    let h_step =
-                        if SAMPLED && !PROGRESSIVE { 0..component.horizontal_sample } else { 0..1 };
-
-                    for h_samp in h_step {
+                for v_samp in 0..vertical {
+                    for h_samp in 0..horizontal {
                         let result = if component_samples_needed {
                             // Fill the array with zeroes, decode_mcu_block expects
                             // a zero based array. Clobber is in zig-zag order though.
@@ -1234,29 +1193,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             clobber_more_than_4x4 = len > 10;
 
                             if let Some(scaled) = context.scaled.as_deref_mut() {
-                                let (block_x, block_y) = if PROGRESSIVE || !SAMPLED {
-                                    (j, mcu_row)
-                                } else {
-                                    (
-                                        j * component.horizontal_sample + h_samp,
-                                        mcu_row * component.vertical_sample + v_samp,
-                                    )
-                                };
+                                let block_x = j * horizontal + h_samp;
+                                let block_y = mcu_row * vertical + v_samp;
                                 scaled.write_block(k, block_x, block_y, tmp)?;
                                 continue;
                             }
 
-                            let idct_position = if PROGRESSIVE {
-                                // For non-interleaved, j indexes data units directly
-                                j * 8
-                            } else {
-                                // derived from stb and rewritten for my tastes
-                                let c2 = v_samp * 8;
-                                let c3 = ((j * component.horizontal_sample) + h_samp) * 8;
-
-                                component.width_stride * c2 + c3
-                            };
-
+                            let idct_position =
+                                (v_samp * component.width_stride + j * horizontal + h_samp) * 8;
                             let idct_pos = channel.get_mut(idct_position..).unwrap();
 
                             if len <= 1 {
@@ -1321,7 +1265,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     "DNL marker found before the end of an MCU row",
                 ));
             }
-            if self.options.strict_mode() && (j + 1 < scan_du_width || !is_last_row)
+            if self.options.strict_mode() && (j + 1 < mcu_width || !is_last_row)
                 && !matches!(stream.marker(), Some(Marker::DNL))
             {
                 return Err(DecodeErrors::FormatStatic(
