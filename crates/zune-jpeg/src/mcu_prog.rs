@@ -833,7 +833,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.parse_dc_refine_interleaved(stream, buffer)?;
             }
         }
-        Ok(())
+        self.check_marker_padding(stream)
     }
 
     #[inline(always)]

@@ -1384,6 +1384,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     fn check_stream_marker_after_mcu_width<B: BitStream>(
         &mut self, stream: &mut B, is_last_row: bool, mcu_row: usize
     ) -> Result<McuContinuation, DecodeErrors> {
+        self.check_marker_padding(stream)?;
         // After all interleaved components, that's an MCU
         // handle stream markers
         //
@@ -1668,11 +1669,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
     }
 
+    pub(crate) fn check_marker_padding<B: BitStream>(&self, stream: &B) -> Result<(), DecodeErrors> {
+        if self.options.strict_mode() && stream.consumed_marker_padding() {
+            return Err(DecodeErrors::FormatStatic(
+                "Entropy-coded data ended at a marker before the scan was complete"
+            ));
+        }
+        Ok(())
+    }
+
     // handle RST markers.
     // No-op if not using restarts
     // this routine is shared with mcu_prog
     #[cold]
     pub(crate) fn handle_rst<B: BitStream>(&mut self, stream: &mut B) -> Result<(), DecodeErrors> {
+        self.check_marker_padding(stream)?;
         self.todo = self.restart_interval;
 
         if let Some(marker) = stream.marker() {
