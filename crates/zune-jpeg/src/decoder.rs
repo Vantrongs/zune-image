@@ -3690,6 +3690,11 @@ where
     pub fn xmp(&self) -> Option<&Vec<u8>> {
         return self.info.xmp_data.as_ref();
     }
+    /// Return the reassembled Extended XMP data for the file without cloning.
+    #[must_use]
+    pub fn extended_xmp(&self) -> Option<&[u8]> {
+        self.info.extended_xmp.as_deref()
+    }
     /// Return the IPTC data for the file
     ///
     /// This returns the raw IPTC data.
@@ -3703,6 +3708,46 @@ where
     #[must_use]
     pub fn iptc(&self) -> Option<&Vec<u8>> {
         return self.info.iptc_data.as_ref();
+    }
+    /// Heap bytes currently retained by parsed JPEG metadata buffers.
+    ///
+    /// Includes EXIF, XMP, Extended XMP (assembled and pending fragments),
+    /// IPTC, ICC chunks, multi-picture information, and gain-map entries
+    /// without cloning any metadata.
+    #[must_use]
+    pub fn metadata_bytes(&self) -> usize {
+        let vec_bytes = |v: &Option<Vec<u8>>| v.as_ref().map_or(0, Vec::capacity);
+        let mut total = vec_bytes(&self.info.exif_data)
+            .saturating_add(vec_bytes(&self.info.xmp_data))
+            .saturating_add(vec_bytes(&self.info.iptc_data))
+            .saturating_add(vec_bytes(&self.info.extended_xmp))
+            .saturating_add(vec_bytes(&self.info.extended_xmp_guid))
+            .saturating_add(vec_bytes(&self.info.multi_picture_information))
+            .saturating_add(
+                self.info
+                    .gain_map_info
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<GainMapInfo>())
+            )
+            .saturating_add(
+                self.icc_data
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<ICCChunk>())
+            )
+            .saturating_add(
+                self.extended_xmp_segments
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<ExtendedXmpSegment>())
+            );
+        for chunk in &self.icc_data {
+            total = total.saturating_add(chunk.data.capacity());
+        }
+        for segment in &self.extended_xmp_segments {
+            total = total
+                .saturating_add(segment.guid.capacity())
+                .saturating_add(segment.data.capacity());
+        }
+        total
     }
     /// Get the output colorspace the image pixels will be decoded into
     ///
