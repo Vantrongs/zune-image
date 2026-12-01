@@ -34,15 +34,15 @@ pub(crate) struct ScaledDecodeState {
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Reduced width and height, each rounded up from the coded dimensions.
     ///
-    /// Returns `None` if headers or nonzero dimensions are unavailable at
-    /// scan start, including images whose height is declared after SOS.
+    /// Returns `None` if headers or nonzero dimensions are unavailable, or for
+    /// reduced scales on images whose height is declared after SOS.
     /// This does not select an output mode or change coded metadata.
     #[must_use]
     pub fn scaled_dimensions(&self, scale: JpegScale) -> Option<(usize, usize)> {
         if !self.headers_decoded
             || self.info.width == 0
             || self.info.height == 0
-            || self.scan_starts_with_unknown_height()
+            || (scale != JpegScale::Full && self.scan_starts_with_unknown_height())
         {
             return None;
         }
@@ -76,11 +76,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// full-size/raw/scanline output discards the previous output sequence and
     /// replays from scan start. The explicit ratio takes precedence over the
     /// scale in `DecoderOptions` for this call only. Coded metadata is unchanged.
-    /// This API does not publish packed progress or progressive previews.
+    /// Reduced output does not publish packed progress or progressive previews.
+    /// [`JpegScale::Full`] uses full-size decoding and its normal progress reporting.
     pub fn decode_scaled_into(
         &mut self, scale: JpegScale, output: &mut [u8]
     ) -> Result<(), DecodeErrors> {
+        if scale == JpegScale::Full {
+            self.decode_headers()?;
+            return self.decode_full_into(output);
+        }
         self.pixels_decoded = 0;
+        self.pixels_decoded_full = false;
         self.progressive_displayed_scans = 0;
         self.decode_headers()?;
         let length = self
@@ -97,7 +103,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.clear_scan_checkpoints();
                 Box::new(ScaledDecodeState {
                     scale,
-                    output: ScaledOutput::new(self, scale)?,
+                    output: ScaledOutput::new(self, scale, false)?,
                     complete: false
                 })
             }
@@ -110,9 +116,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 ))?;
                 state.complete = true;
             }
-            state.output.pack(self, &mut output[..length])
+            state.output.pack(
+                self,
+                &mut output[..length],
+                0,
+                state.output.width * self.options.jpeg_get_out_colorspace().num_components(),
+            )
         })();
         self.pixels_decoded = 0;
+        self.pixels_decoded_full = false;
         self.progressive_displayed_scans = 0;
         self.scaled_output = Some(state);
         result
@@ -129,6 +141,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 }
 
 pub(crate) struct ScaledOutput {
+    pub(crate) stripe: Option<usize>,
+    pub(crate) complete: bool,
+    stripe_height: usize,
+    pub(crate) full_planes: bool,
+    rows: [Vec<i16>; MAX_COMPONENTS],
     width:  usize,
     planes: Vec<ScaledPlane>
 }
@@ -137,6 +154,8 @@ struct ScaledPlane {
     width:             usize,
     height:            usize,
     stride:            usize,
+    strip_rows: usize,
+    origin: usize,
     block_size:        usize,
     horizontal_expand: usize,
     vertical_expand:   usize,
@@ -145,9 +164,34 @@ struct ScaledPlane {
     samples:           Vec<i16>
 }
 
+pub(crate) fn component_block_size(
+    minimum: usize, h_max: usize, v_max: usize, horizontal: usize, vertical: usize,
+) -> usize {
+    let mut side = minimum;
+    // At half scale a 4:2:0 chroma block can reconstruct all eight samples.
+    while side < 8
+        && (h_max * minimum) % (horizontal * side * 2) == 0
+        && (v_max * minimum) % (vertical * side * 2) == 0
+    {
+        side *= 2;
+    }
+    side
+}
+
+// Packed conversion uses integer expansion. At a fractional ratio it reads
+// ahead of the nominal output stripe and clamps to the component's last row.
+pub(crate) fn requires_full_planes<T: ZByteReaderTrait>(
+    decoder: &JpegDecoder<T>, minimum: usize, h: usize, v: usize,
+) -> bool {
+    decoder.components.len() > 1 && decoder.components.iter().any(|c| {
+        let side = component_block_size(minimum, h, v, c.horizontal_sample, c.vertical_sample);
+        (v * minimum) % (c.vertical_sample * side) != 0
+    })
+}
+
 impl ScaledOutput {
-    fn new<T: ZByteReaderTrait>(
-        decoder: &JpegDecoder<T>, scale: JpegScale
+    pub(crate) fn new<T: ZByteReaderTrait>(
+        decoder: &JpegDecoder<T>, scale: JpegScale, stripes: bool,
     ) -> Result<Self, DecodeErrors> {
         let width = usize::from(decoder.info.width);
         let height = usize::from(decoder.info.height);
@@ -169,17 +213,17 @@ impl ScaledOutput {
             .map(|c| c.vertical_sample)
             .max()
             .ok_or(DecodeErrors::FormatStatic("scaled image has no components"))?;
+        let normalize_gray = stripes && decoder.components.len() == 1;
+        let (h_max, v_max) = if normalize_gray { (1, 1) } else { (h_max, v_max) };
+        let full_planes = !stripes || requires_full_planes(decoder, minimum, h_max, v_max);
         let mut planes = Vec::with_capacity(decoder.components.len());
         for component in &decoder.components {
-            let mut block_size = minimum;
-            // Match native component-size selection: e.g. half-scale 4:2:0
-            // reconstructs 4x4 luma and 8x8 chroma, requiring no upsampling.
-            while block_size < 8
-                && (h_max * minimum) % (component.horizontal_sample * block_size * 2) == 0
-                && (v_max * minimum) % (component.vertical_sample * block_size * 2) == 0
-            {
-                block_size *= 2;
-            }
+            let (horizontal, vertical) = if normalize_gray {
+                (1, 1)
+            } else {
+                (component.horizontal_sample, component.vertical_sample)
+            };
+            let block_size = component_block_size(minimum, h_max, v_max, horizontal, vertical);
             let transform = match block_size {
                 1 => idct_scaled_1x1,
                 2 => idct_scaled_2x2,
@@ -194,27 +238,51 @@ impl ScaledOutput {
                 14 => idct_scaled_14x14,
                 _ => unreachable!()
             };
-            let stride = width.div_ceil(h_max * 8) * component.horizontal_sample * block_size;
-            let rows = height.div_ceil(v_max * 8) * component.vertical_sample * block_size;
+            let stride = width.div_ceil(h_max * 8) * horizontal * block_size;
+            let strip_count = height.div_ceil(v_max * 8);
+            let rows =
+                (if full_planes { strip_count } else { strip_count.min(2) }) * vertical * block_size;
             let length = stride
                 .checked_mul(rows)
                 .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
             planes.push(ScaledPlane {
-                width: (width * component.horizontal_sample * block_size).div_ceil(h_max * 8),
-                height: (height * component.vertical_sample * block_size).div_ceil(v_max * 8),
+                width: (width * horizontal * block_size).div_ceil(h_max * 8),
+                height: (height * vertical * block_size).div_ceil(v_max * 8),
                 stride,
+                strip_rows: vertical * block_size,
+                origin: 0,
                 block_size,
-                horizontal_expand: h_max * minimum / (component.horizontal_sample * block_size),
-                vertical_expand: v_max * minimum / (component.vertical_sample * block_size),
+                horizontal_expand: h_max * minimum / (horizontal * block_size),
+                vertical_expand: v_max * minimum / (vertical * block_size),
                 fancy: minimum > 1,
                 transform,
                 samples: vec![128; length]
             });
         }
+        let output_width = (width * scale.numerator()).div_ceil(scale.denominator());
         Ok(Self {
-            width: (width * scale.numerator()).div_ceil(scale.denominator()),
+            stripe: stripes.then_some(0),
+            complete: false,
+            full_planes,
+            stripe_height: v_max * minimum,
+            rows: core::array::from_fn(|_| vec![0; output_width.div_ceil(16) * 16]),
+            width: output_width,
             planes
         })
+    }
+
+    pub(crate) fn select_stripe(&mut self, stripe: usize, clear_unwritten: bool) {
+        let reuse = stripe >= 2 && self.stripe != Some(stripe);
+        self.stripe = Some(stripe);
+        if self.full_planes { return; }
+        for plane in &mut self.planes {
+            plane.origin = (stripe & !1) * plane.strip_rows;
+            if reuse && clear_unwritten {
+                let length = plane.strip_rows * plane.stride;
+                let start = (stripe % 2) * length;
+                plane.samples[start..start + length].fill(128);
+            }
+        }
     }
 
     pub(crate) fn write_block(
@@ -227,10 +295,15 @@ impl ScaledOutput {
                 "invalid scaled output component"
             ))?;
         let side = plane.block_size;
-        if x >= plane.stride / side || y >= plane.samples.len() / plane.stride / side {
+        let row = (y * side)
+            .checked_sub(plane.origin)
+            .ok_or(DecodeErrors::FormatStatic(
+                "scaled block precedes current stripe",
+            ))?;
+        if x >= plane.stride / side || row >= plane.samples.len() / plane.stride {
             return Err(DecodeErrors::FormatStatic("scaled block outside component"));
         }
-        let offset = y * side * plane.stride + x * side;
+        let offset = row * plane.stride + x * side;
         // Full-size chroma IDCTs may mutate their input. Keep the entropy
         // decoder's sparse scratch coefficients intact on every backend.
         let mut coefficients = *coefficients;
@@ -242,21 +315,44 @@ impl ScaledOutput {
         Ok(())
     }
 
-    fn pack<T: ZByteReaderTrait>(
-        &self, decoder: &JpegDecoder<T>, output: &mut [u8]
+    pub(crate) fn ready_rows(&self, height: usize) -> usize {
+        let end = (self.stripe.unwrap() + 1) * self.stripe_height;
+        if end >= height {
+            return height;
+        }
+        if self.full_planes {
+            let strips = self.stripe.unwrap() + 1;
+            return self.planes.iter().fold(end, |ready, plane| {
+                let rows = strips * plane.strip_rows;
+                if rows >= plane.height { return ready; }
+                let defer = usize::from(plane.fancy && plane.vertical_expand == 2);
+                ready.min(rows * plane.vertical_expand - defer)
+            });
+        }
+        let defer = self
+            .planes
+            .iter()
+            .any(|p| p.fancy && p.vertical_expand == 2);
+        end - usize::from(defer)
+    }
+
+    pub(crate) fn pack<T: ZByteReaderTrait>(
+        &mut self, decoder: &JpegDecoder<T>, output: &mut [u8], first_row: usize, stride: usize,
     ) -> Result<(), DecodeErrors> {
         let padded_width = self.width.div_ceil(16) * 16;
-        let mut rows: [Vec<i16>; MAX_COMPONENTS] = core::array::from_fn(|_| vec![0; padded_width]);
+        let rows = &mut self.rows;
         let output_colorspace = decoder.options.jpeg_get_out_colorspace();
         let row_bytes = self.width * output_colorspace.num_components();
         let mut cancel = decoder.cancel_debounced(self.width.div_ceil(8));
-        for (y, row) in output.chunks_exact_mut(row_bytes).enumerate() {
-            if cancel.is_cancelled() {
+        for (y, row) in output.chunks_exact_mut(stride).enumerate() {
+            let y = first_row + y;
+            let row = &mut row[..row_bytes];
+            if self.stripe.is_none() && cancel.is_cancelled() {
                 return Err(DecodeErrors::Cancelled);
             }
             for (plane, samples) in self.planes.iter().zip(rows.iter_mut()) {
                 if plane.horizontal_expand == 1 && plane.vertical_expand == 1 {
-                    let start = y.min(plane.height - 1) * plane.stride;
+                    let start = plane.row_offset(y);
                     let width = self.width.min(plane.width);
                     samples[..width].copy_from_slice(&plane.samples[start..start + width]);
                     let edge = samples[width - 1];
@@ -284,8 +380,18 @@ impl ScaledOutput {
 }
 
 impl ScaledPlane {
+    fn row_offset(&self, y: usize) -> usize {
+        let y = y.min(self.height - 1);
+        if y >= self.origin {
+            (y - self.origin) * self.stride
+        } else {
+            // The previous stripe occupies the second half after a wrap.
+            (2 * self.strip_rows - (self.origin - y)) * self.stride
+        }
+    }
+
     fn at(&self, x: usize, y: usize) -> i16 {
-        self.samples[y.min(self.height - 1) * self.stride + x.min(self.width - 1)]
+        self.samples[self.row_offset(y) + x.min(self.width - 1)]
     }
 
     fn sample(&self, x: usize, y: usize) -> i16 {

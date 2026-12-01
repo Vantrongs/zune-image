@@ -25,6 +25,8 @@ use crate::misc::{calculate_padded_width, setup_component_params};
 use crate::worker::{color_convert, upsample};
 use crate::JpegDecoder;
 
+pub(crate) const MAX_INTER_SCAN_MARKERS: usize = 64;
+
 /// The size of a DC block for a MCU.
 pub const DCT_BLOCK: usize = 64;
 
@@ -111,11 +113,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
-        let (mut mcu_width, mut mcu_height);
+        if self.input_colorspace == ColorSpace::Luma && self.is_interleaved {
+            warn!("Grayscale image with down-sampled component, resetting component details");
 
+            self.reset_params();
+        }
+
+        let (mcu_width, mcu_height);
+
+        let scaled = matches!(output, McuDecodeOutput::Scaled(_));
         if self.is_interleaved {
-            // set upsampling functions
-            self.set_upsampling();
+            if !scaled {
+                self.set_upsampling();
+            }
 
             mcu_width = self.mcu_x;
             mcu_height = self.mcu_y;
@@ -137,19 +147,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         {
             // Output contains two block rows per coded MCU row.
             self.coeff = 2;
-        }
-
-        if self.input_colorspace == ColorSpace::Luma && self.is_interleaved {
-            warn!("Grayscale image with down-sampled component, resetting component details");
-
-            self.reset_params();
-
-            mcu_width = self.info.width.div_ceil(8) as usize;
-            mcu_height = if self.expects_dnl {
-                self.options.max_height().div_ceil(8)
-            } else {
-                self.info.height.div_ceil(8) as usize
-            };
         }
         let width = usize::from(self.info.width);
 
@@ -190,7 +187,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                if !resuming || comp.raw_coeff.len() != len {
+                if !scaled && (!resuming || comp.raw_coeff.len() != len) {
                     // Reuse capacity across decodes; zero contents.
                     comp.raw_coeff.clear();
                     comp.raw_coeff.resize(len, 0);
@@ -250,7 +247,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             stream.restore_snapshot(checkpoint.bitstream_state);
         }
 
-        let is_hv = usize::from(self.is_interleaved && !raw_mode);
+        let is_hv = usize::from(self.is_interleaved && !raw_mode && !scaled);
         let upsampler_scratch_size = is_hv
             * self
                 .components
@@ -324,11 +321,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         return Err(DecodeErrors::ExhaustedData);
                     }
                     if all_components_in_first_scan {
-                        if let Some(remaining) =
-                            output.pixels_mut().and_then(|pixels| pixels.get_mut(pixels_written..))
-                        {
-                            remaining.fill(128);
-                        }
+                        self.fill_remaining_pixels(output, pixels_written);
                         return Ok(());
                     }
                     break 'sos;
@@ -453,11 +446,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                                 McuDecodeOutput::RawPlanes(raw_planes) => {
                                     self.copy_raw_planes_for_mcu_stripe(i, raw_planes)?;
                                 }
-                                McuDecodeOutput::Scanlines(_) => return Err(e),
-                                McuDecodeOutput::Scaled(_) => {},
+                                McuDecodeOutput::Scanlines(sink) => {
+                                    if !stream.consumed_past_end() {
+                                        let mut written = 0;
+                                        self.post_process(sink.pixels, sink.stride, i, mcu_height, width,
+                                            padded_width, &mut written, upsampler_scratch_space)?;
+                                        sink.rows_written = written / sink.stride;
+                                    }
+                                    self.fill_remaining_pixels(output, 0);
+                                }
+                                McuDecodeOutput::Scaled(target) => target.complete = true,
                             }
-                        } else if let Some(pixels) = output.pixels_mut() {
-                            pixels.fill(128);
+                        } else {
+                            self.fill_remaining_pixels(output, 0);
                         }
                         return Ok(());
                     }
@@ -490,11 +491,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         return Err(DecodeErrors::ExhaustedData);
                     }
                     if all_components_in_first_scan {
-                        if let Some(remaining) =
-                            output.pixels_mut().and_then(|pixels| pixels.get_mut(pixels_written..))
-                        {
-                            remaining.fill(128);
-                        }
+                        self.fill_remaining_pixels(output, pixels_written);
                         return Ok(());
                     }
                     break 'sos;
@@ -502,10 +499,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 // A pull request must not publish a row assembled after the
                 // entropy reader exhausted visible input.
-                if output.requested_output_stripe().is_some() && stream.overread_by() > 0 {
+                if output.requested_output_stripe().is_some() && stream.overread_by() > 0
+                    && (self.scan_eof_is_error() || output.is_raw())
+                {
                     return Err(DecodeErrors::ExhaustedData);
                 }
-                if output.requested_output_stripe().is_some() {
+                let allow_lenient_dnl = !output.is_raw()
+                    && self.scanlines_finite()
+                    && !self.options.strict_mode()
+                    && matches!(terminate, McuContinuation::Terminate(TerminationReason::UnexpectedDnl));
+                if output.requested_output_stripe().is_some() && !allow_lenient_dnl {
                     if let McuContinuation::Terminate(reason) = &terminate {
                         return Err(reason.raw_error());
                     }
@@ -530,7 +533,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let pull_row_ready = output.requested_output_stripe().is_some();
                     let final_pull_row = output.requested_raw_stripe().is_some()
                         && i + 1 == scan_mcu_height;
-                    if pull_row_ready && self.pending_dnl_height.is_none() {
+                    if pull_row_ready && !allow_lenient_dnl && self.pending_dnl_height.is_none() {
                         if i + 1 == scan_mcu_height {
                             if let McuContinuation::InterScanMarker(marker) = &terminate {
                                 // `check_stream_marker_after_mcu_width` removes the marker before
@@ -600,6 +603,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             scanlines.rows_written = stripe_written / scanlines.stride;
                         }
                     }
+                    if allow_lenient_dnl {
+                        self.fill_remaining_pixels(output, pixels_written);
+                        return Ok(());
+                    }
                     if pull_row_ready && !final_pull_row {
                         return Ok(());
                     }
@@ -638,9 +645,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             // (this header used to be parsed during the row decode).
                             Err(e) if e.is_recoverable_eof() && !self.scan_eof_is_error() => {
                                 error!("{e}");
-                                if let Some(pixels) = output.pixels_mut() {
-                                    pixels.fill(128);
-                                }
+                                self.fill_remaining_pixels(output, 0);
                                 return Ok(());
                             }
                             Err(e) => return Err(e)
@@ -690,12 +695,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                     McuContinuation::Terminate(_) => {
                         warn!("Got terminate signal, will not process further");
-                        if let Some(v) = output
-                            .pixels_mut()
-                            .and_then(|p| p.get_mut(pixels_written..))
-                        {
-                            v.fill(128);
-                        }
+                        self.fill_remaining_pixels(output, pixels_written);
                         return Ok(());
                     }
                     McuContinuation::DnlFound(height) => {
@@ -1482,7 +1482,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self, first_marker: Marker, stream: &mut B, final_scan: bool,
     ) -> Result<InterScanEnd, DecodeErrors> {
         // Limit iterations to prevent DoS from malicious files.
-        const MAX_INTER_SCAN_MARKERS: usize = 64;
 
         let inter_scan_snapshot = if self.scan_checkpoint().is_some() {
             Some((
@@ -1899,7 +1898,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 }
 
-const SOS_AFTER_COMPLETE_SCAN: &str = "SOS after a baseline scan that already had all components";
+pub(crate) const SOS_AFTER_COMPLETE_SCAN: &str =
+    "SOS after a baseline scan that already had all components";
 
 /// Where [`JpegDecoder::advance_to_next_sos`] stopped.
 enum InterScanEnd {

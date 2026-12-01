@@ -15,6 +15,8 @@ use crate::colorspace::ColorSpace;
 /// Native JPEG reduced-IDCT output ratios. Dimensions are rounded up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JpegScale {
+    /// Decode at the coded dimensions.
+    Full,
     /// Decode at one half of the coded width and height.
     Half,
     /// Decode at one quarter of the coded width and height.
@@ -36,17 +38,18 @@ impl JpegScale {
     #[must_use]
     pub const fn numerator(self) -> usize {
         match self {
-            Self::Half | Self::Quarter | Self::Eighth => 1,
+            Self::Full | Self::Half | Self::Quarter | Self::Eighth => 1,
             Self::ThreeEighths | Self::ThreeQuarters => 3,
             Self::FiveEighths => 5,
             Self::SevenEighths => 7
         }
     }
 
-    /// The denominator of the reduced output ratio (2, 4, or 8).
+    /// The denominator of the output ratio (1, 2, 4, or 8).
     #[must_use]
     pub const fn denominator(self) -> usize {
         match self {
+            Self::Full => 1,
             Self::Half => 2,
             Self::Quarter | Self::ThreeQuarters => 4,
             Self::Eighth | Self::ThreeEighths | Self::FiveEighths | Self::SevenEighths => 8
@@ -506,11 +509,11 @@ impl DecoderOptions {
 
     /// Select native reduced-IDCT output for packed JPEG decoding.
     ///
-    /// Pass `None` to restore full-size output. This does not change coded
-    /// dimensions, raw component output, or scanline sessions.
+    /// Pass `None` or [JpegScale::Full] to restore full-size output. This
+    /// scale also applies to converted scanlines. Raw output uses coded dimensions.
     #[must_use]
     pub fn jpeg_set_scale(mut self, scale: impl Into<Option<JpegScale>>) -> Self {
-        self.jpeg_scale = scale.into();
+        self.jpeg_scale = scale.into().filter(|s| *s != JpegScale::Full);
         self
     }
 }

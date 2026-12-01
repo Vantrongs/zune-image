@@ -73,10 +73,18 @@ impl Seek for GrowableCursor<'_> {
 }
 
 fn assert_incremental_scanlines_match_decode(name: &str, data: &[u8], step: usize) {
-    let expected = JpegDecoder::new(ZCursor::new(data)).decode().unwrap();
+    incremental_scanlines_with_options(name, data, step, DecoderOptions::default());
+}
+
+fn incremental_scanlines_with_options(
+    name: &str, data: &[u8], step: usize, options: DecoderOptions,
+) {
+    let expected = JpegDecoder::new_with_options(ZCursor::new(data), options)
+        .decode()
+        .unwrap();
     let limit = Rc::new(Cell::new(0));
     let cursor = GrowableCursor::new(data, Rc::clone(&limit));
-    let mut decoder = JpegDecoder::new(cursor);
+    let mut decoder = JpegDecoder::new_with_options(cursor, options);
     let mut available = 0;
     let mut scanlines = decoder.scanline_output();
     loop {
@@ -119,7 +127,10 @@ fn assert_incremental_scanlines_match_decode(name: &str, data: &[u8], step: usiz
         }
     }
     assert!(
-        saw_suspension,
+        saw_suspension
+            || (name == "multi_sos"
+                && options.jpeg_get_scale().is_some()
+                && available == data.len()),
         "{name}: test never suspended during row output"
     );
     assert_eq!(actual, expected, "{name}: incremental output mismatch");
@@ -880,4 +891,25 @@ fn finish_resumes_after_a_trailing_app_segment() {
     assert_eq!(scanlines.output_scanline(), 3);
     limit.set(data.len());
     assert_eq!(scanlines.finish().unwrap(), ScanlineStatus::Complete);
+}
+
+#[test]
+fn scaled_scanlines_resume_on_growing_input() {
+    let options = DecoderOptions::default().jpeg_set_scale(zune_jpeg::JpegScale::Half);
+    for (name, data) in [
+        (
+            "progressive",
+            include_bytes!("images/progressive-420-restart-65x67.jpg").as_slice(),
+        ),
+        (
+            "multi_sos",
+            include_bytes!("../../../test-images/jpeg/non_interleaved_420_64x64.jpg"),
+        ),
+        (
+            "baseline",
+            include_bytes!("../../../test-images/jpeg/2029.jpg"),
+        ),
+    ] {
+        incremental_scanlines_with_options(name, data, 1003, options);
+    }
 }

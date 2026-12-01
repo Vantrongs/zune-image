@@ -2,7 +2,7 @@ use std::fs;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
+use zune_jpeg::{JpegDecoder, JpegScale};
 
 #[test]
 fn test_dnl_decoding() {
@@ -17,6 +17,8 @@ fn test_dnl_decoding() {
     let info = decoder.info().unwrap();
     assert_eq!(info.width, 8192);
     assert_eq!(info.height, 0, "DNL image: height must be 0 after decode_headers (real height is in the DNL marker)");
+    assert_eq!(decoder.scaled_dimensions(JpegScale::Full), None);
+    assert_eq!(decoder.scaled_output_buffer_size(JpegScale::Full), None);
 
     // decode() runs entropy decoding, intercepts the DNL marker, and returns
     // the correctly-sized pixel buffer.
@@ -24,7 +26,20 @@ fn test_dnl_decoding() {
     let info_after = decoder.info().unwrap();
     assert_eq!(info_after.height, 7524, "DNL image: height must be set after decode()");
     assert_eq!(pixels.len(), 8192 * 7524 * 3);
+    assert_eq!(decoder.scaled_dimensions(JpegScale::Full), Some((8192, 7524)));
+    assert_eq!(
+        decoder.scaled_output_buffer_size(JpegScale::Full),
+        Some(8192 * 7524 * 3)
+    );
+    assert_eq!(decoder.scaled_dimensions(JpegScale::Half), None);
+    assert_eq!(decoder.scaled_output_buffer_size(JpegScale::Half), None);
     drop(pixels);
+    assert!(matches!(
+        decoder.scanline_output().start(),
+        Err(zune_jpeg::errors::DecodeErrors::FormatStatic(
+            "converted scanline output does not support DNL images"
+        ))
+    ));
 
     // DNL completes the scan even though the decoder's sentinel row bound has
     // not been reached. Trailing metadata therefore has final-scan semantics:
@@ -40,4 +55,12 @@ fn test_dnl_decoding() {
     let pixels = decoder.decode().unwrap();
     assert_eq!(decoder.info().unwrap().height, 7524);
     assert_eq!(pixels.len(), 8192 * 7524);
+    assert_eq!(decoder.scaled_dimensions(JpegScale::Full), Some((8192, 7524)));
+    let exact_len = decoder.scaled_output_buffer_size(JpegScale::Full).unwrap();
+    assert_eq!(exact_len, 8192 * 7524);
+    assert_eq!(decoder.scaled_dimensions(JpegScale::Half), None);
+    assert_eq!(decoder.scaled_output_buffer_size(JpegScale::Half), None);
+    let mut exact = vec![0; exact_len];
+    decoder.decode_scaled_into(JpegScale::Full, &mut exact).unwrap();
+    assert_eq!(exact, pixels);
 }

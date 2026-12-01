@@ -43,7 +43,10 @@
 //! full internal pixel image. It uses the decoder's configured output
 //! colorspace and supports caller-selected row stride. `read_scanlines()` starts
 //! the session lazily; call `start()` explicitly only when output geometry or
-//! header errors are needed before allocating row storage.
+//! header errors are needed before allocating row storage. For complete seekable
+//! input, [`JpegDecoder::scanline_output_complete`] indexes multi-scan JPEGs
+//! during preflight. [`ScanlineDecodeSession::workspace_bytes`] then reports
+//! the decoder workspace bound, including any buffered truncation recovery.
 //!
 //! ```no_run
 //! use zune_core::bytestream::ZCursor;
@@ -51,7 +54,7 @@
 //!
 //! let data = std::fs::read("photo.jpg").unwrap();
 //! let mut decoder = JpegDecoder::new(ZCursor::new(&data));
-//! let mut scanlines = decoder.scanline_output();
+//! let mut scanlines = decoder.scanline_output_complete();
 //! assert_eq!(scanlines.start().unwrap(), ScanlineStatus::Ready);
 //! let row_bytes = scanlines.output_row_bytes().unwrap();
 //! let mut output = vec![0; row_bytes * 16];
@@ -84,8 +87,8 @@
 //! native reduced-IDCT samples, not a resized full-size image. Output dimensions
 //! are rounded up; component-specific IDCT sizes account for chroma subsampling.
 //! [`JpegDecoder`] retains reduced planes across incremental retries and publishes
-//! converted pixels only after reconstruction completes. Coded metadata,
-//! raw-plane, and scanline geometry are unchanged. Changing scale,
+//! converted pixels only after reconstruction completes. Coded metadata and
+//! raw-plane geometry use the coded dimensions. Converted scanlines follow the configured scale. Changing scale,
 //! options, or output paths discards cached scaled state and restarts decoding.
 //!
 //! ## Incremental input
@@ -364,6 +367,7 @@ mod mcu;
 mod mcu_prog;
 mod misc;
 mod scaled;
+mod strip;
 mod unsafe_utils;
 mod unsafe_utils_avx2;
 mod unsafe_utils_neon;

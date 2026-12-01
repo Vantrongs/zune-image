@@ -1,0 +1,537 @@
+//! Scan-local entropy cursors for stable converted output from seekable input.
+use crate::{
+    bitstream::{BitStream, BitStreamHuffman, BitstreamStateSnapshot},
+    decoder::{EntropyTables, McuDecodeOutput, SosParamsSnapshot, MAX_COMPONENTS},
+    errors::DecodeErrors,
+    headers::parse_sos,
+    marker::Marker,
+    mcu_prog::ScanRows,
+    misc::setup_component_params,
+    JpegDecoder,
+};
+use alloc::{boxed::Box, vec::Vec};
+use zune_core::{bytestream::ZByteReaderTrait, colorspace::ColorSpace};
+
+// Bulk reads avoid seeking to check EOF on every entropy byte in file readers.
+fn next_marker<T: ZByteReaderTrait>(
+    decoder: &mut JpegDecoder<T>, resume: &mut usize,
+) -> Result<Marker, DecodeErrors> {
+    let mut buffer = [0; 4096];
+    let mut prefix = false;
+    let mut start = *resume;
+    loop {
+        decoder.check_cancelled()?;
+        let count = decoder.stream.read_bytes(&mut buffer)?;
+        if count == 0 {
+            return Err(DecodeErrors::ExhaustedData);
+        }
+        let end = start
+            .checked_add(count)
+            .ok_or(DecodeErrors::FormatStatic("Scan offset exceeds usize"))?;
+        for (i, &byte) in buffer[..count].iter().enumerate() {
+            if prefix && byte != 0xff && byte != 0 && !(0xd0..=0xd7).contains(&byte) {
+                decoder.stream.rewind(count - i - 1)?;
+                *resume = start + i - 1;
+                return Marker::from_u8(byte)
+                    .ok_or(DecodeErrors::FormatStatic("Unknown inter-scan marker"));
+            }
+            prefix = byte == 0xff;
+        }
+        start = end;
+        *resume = start - usize::from(prefix);
+    }
+}
+
+#[cfg(feature = "arith")]
+#[derive(Clone, Copy)]
+struct ArithmeticContexts {
+    dc: [crate::bitstream_arith::ArithDCTables; MAX_COMPONENTS],
+    ac: [crate::bitstream_arith::ArithACTables; MAX_COMPONENTS],
+}
+
+#[derive(Clone, Copy)]
+struct ScanCursor {
+    stopped: bool,
+    position: usize,
+    todo: usize,
+    predictions: [(i32, i32); MAX_COMPONENTS],
+    entropy: BitstreamStateSnapshot,
+}
+
+struct Scan {
+    sos: SosParamsSnapshot,
+    cursor: ScanCursor,
+    table_bank: usize,
+    restart: usize,
+    #[cfg(feature = "arith")]
+    arithmetic: Option<Box<[ArithmeticContexts; 2]>>,
+    pending: Option<ScanCursor>,
+}
+
+pub(crate) struct StripDecoder {
+    truncated: bool,
+    terminated: bool,
+    resume: usize,
+    tables_changed: bool,
+    inter_scan_markers: usize,
+    seen: [bool; MAX_COMPONENTS],
+    scans: Vec<Scan>,
+    // Keep each expanded table bank in place as the scan index grows.
+    #[allow(clippy::vec_box)]
+    tables: Vec<Box<EntropyTables>>,
+    end: usize,
+    blocks: [Vec<i16>; MAX_COMPONENTS],
+}
+
+impl StripDecoder {
+    pub(crate) fn index<T: ZByteReaderTrait>(
+        decoder: &mut JpegDecoder<T>,
+    ) -> Result<Self, DecodeErrors> {
+        setup_component_params(decoder)?;
+        if decoder.is_interleaved && decoder.input_colorspace == ColorSpace::Luma {
+            decoder.reset_params();
+            setup_component_params(decoder)?;
+        }
+        for component in &mut decoder.components {
+            component.progressive_bits.fill(-1);
+            component.progressive_dc_seen = false;
+        }
+        let mut index = Self {
+            scans: Vec::new(),
+            tables: Vec::new(),
+            seen: [false; MAX_COMPONENTS],
+            tables_changed: true,
+            inter_scan_markers: 0,
+            end: 0,
+            truncated: false,
+            terminated: false,
+            resume: decoder.stream_position()?,
+            blocks: Default::default(),
+        };
+        index.add_scan(decoder)?;
+        Ok(index)
+    }
+
+    fn add_scan<T: ZByteReaderTrait>(
+        &mut self, decoder: &mut JpegDecoder<T>,
+    ) -> Result<(), DecodeErrors> {
+        if self.scans.len() >= decoder.options.jpeg_get_max_scans() {
+            return Err(DecodeErrors::FormatStatic("Too many JPEG scans"));
+        }
+        let sos = decoder.capture_sos_params();
+        for &k in &sos.z_order[..usize::from(sos.num_scans)] {
+            if !decoder.is_progressive && self.seen[k] {
+                return Err(DecodeErrors::FormatStatic(
+                    "Repeated sequential component scan",
+                ));
+            }
+            self.seen[k] |= !decoder.is_progressive || (sos.spec_start == 0 && sos.succ_high == 0);
+        }
+        if self.tables_changed && !decoder.is_arithmetic {
+            self.tables.push(Box::new(decoder.entropy_tables.clone()));
+            self.tables_changed = false;
+        }
+        self.scans.push(Scan {
+            sos,
+            table_bank: self.tables.len().saturating_sub(1),
+            restart: decoder.restart_interval,
+            #[cfg(feature = "arith")]
+            arithmetic: decoder.is_arithmetic.then(|| {
+                crate::bitstream_arith::BitStreamArithmetic::reset_arith_tables(
+                    &mut decoder.entropy_tables,
+                );
+                Box::new(
+                    [ArithmeticContexts {
+                        dc: decoder.entropy_tables.dc_arithmetic,
+                        ac: decoder.entropy_tables.ac_arithmetic,
+                    }; 2],
+                )
+            }),
+            cursor: ScanCursor {
+                stopped: false,
+                position: decoder.stream_position()?,
+                entropy: BitstreamStateSnapshot::None,
+                todo: if decoder.restart_interval == 0 {
+                    usize::MAX
+                } else {
+                    decoder.restart_interval
+                },
+                predictions: [(0, 0); MAX_COMPONENTS],
+            },
+            pending: None,
+        });
+        if decoder.is_progressive {
+            decoder.accept_progressive_precision();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn index_remaining<T: ZByteReaderTrait>(
+        &mut self, decoder: &mut JpegDecoder<T>, allow_truncated: bool,
+    ) -> Result<(), DecodeErrors> {
+        decoder.stream.set_position(self.resume)?;
+        loop {
+            let pending_sequential = !decoder.is_progressive
+                && self.seen[..decoder.components.len()].contains(&false);
+            let marker = match next_marker(decoder, &mut self.resume) {
+                Ok(marker) => marker,
+                Err(e)
+                    if allow_truncated
+                        && e.is_recoverable_eof()
+                        && !(pending_sequential && self.inter_scan_markers > 0) =>
+                {
+                    self.truncated = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let metadata = !matches!(marker, Marker::SOS | Marker::EOI);
+            let final_scan = !decoder.is_progressive && !pending_sequential;
+            if !decoder.is_progressive {
+                let limit = crate::mcu::MAX_INTER_SCAN_MARKERS;
+                if (metadata && !final_scan && self.inter_scan_markers >= limit)
+                    || (marker == Marker::SOS && self.inter_scan_markers > limit)
+                {
+                    return Err(DecodeErrors::FormatStatic(
+                        "Too many markers between scans (exceeded limit of 64)",
+                    ));
+                }
+            }
+            let result = match marker {
+                Marker::EOI => break,
+                Marker::SOS if final_scan => {
+                    if decoder.options.strict_mode() {
+                        return Err(DecodeErrors::FormatStatic(
+                            crate::mcu::SOS_AFTER_COMPLETE_SCAN,
+                        ));
+                    }
+                    break;
+                }
+                Marker::SOS => parse_sos(decoder).and_then(|()| self.add_scan(decoder)),
+                Marker::DHT => {
+                    self.tables_changed = true;
+                    decoder.parse_marker_inner(marker)
+                }
+                Marker::DNL if !decoder.is_progressive && self.inter_scan_markers == 0 => {
+                    if decoder.options.strict_mode() {
+                        return Err(DecodeErrors::Format(alloc::format!(
+                            "Marker {marker:?} found where not expected"
+                        )));
+                    }
+                    let skip_dnl = (|| -> Result<(), DecodeErrors> {
+                        let length = decoder.stream.get_u16_be_err()?;
+                        decoder.stream.skip(usize::from(length).saturating_sub(2))?;
+                        Ok(())
+                    })();
+                    if let Err(error) = skip_dnl {
+                        if allow_truncated && error.is_recoverable_eof() {
+                            self.terminated = true;
+                            self.truncated = true;
+                            break;
+                        }
+                        return Err(error);
+                    }
+                    self.terminated = true;
+                    break;
+                }
+                Marker::DNL | Marker::DQT | Marker::DRI | Marker::DAC | Marker::COM | Marker::APP(_) => {
+                    decoder.parse_marker_inner(marker)
+                }
+                _ => return Err(DecodeErrors::FormatStatic("Unsupported inter-scan marker")),
+            };
+            if let Err(error) = result {
+                if decoder.is_progressive
+                    && marker == Marker::DNL
+                    && !decoder.options.strict_mode()
+                    && !error.is_recoverable_eof()
+                    && !matches!(error, DecodeErrors::Cancelled | DecodeErrors::IoErrors(_))
+                {
+                    break;
+                }
+                if allow_truncated
+                    && error.is_recoverable_eof()
+                    && !(pending_sequential && (metadata || self.inter_scan_markers > 0))
+                {
+                    if !decoder.is_progressive && marker == Marker::SOS {
+                        self.terminated = true;
+                    }
+                    self.truncated = true;
+                    break;
+                }
+                return Err(error);
+            }
+            self.inter_scan_markers = if metadata { self.inter_scan_markers + 1 } else { 0 };
+            self.resume = decoder.stream_position()?;
+        }
+        if decoder.options.strict_mode() && !self.truncated && self.seen[..decoder.components.len()].contains(&false) {
+            return Err(DecodeErrors::FormatStatic("Missing component scan"));
+        }
+        decoder.reassemble_extended_xmp();
+        self.end = decoder.stream_position()?;
+        Ok(())
+    }
+
+    pub(crate) fn commit(&mut self) {
+        for scan in &mut self.scans {
+            scan.cursor = scan.pending.take().unwrap();
+            #[cfg(feature = "arith")]
+            if let Some(contexts) = &mut scan.arithmetic {
+                contexts.swap(0, 1);
+            }
+        }
+    }
+
+    pub(crate) fn index_bytes(&self) -> usize {
+        #[cfg(feature = "arith")]
+        let contexts = self.scans.iter().filter(|s| s.arithmetic.is_some()).count()
+            * core::mem::size_of::<[ArithmeticContexts; 2]>();
+        #[cfg(not(feature = "arith"))]
+        let contexts = 0;
+        core::mem::size_of::<Self>()
+            + contexts
+            + self.scans.capacity() * core::mem::size_of::<Scan>()
+            + self.tables.len() * core::mem::size_of::<EntropyTables>()
+            + self.tables.capacity() * core::mem::size_of::<Box<EntropyTables>>()
+    }
+
+    pub(crate) fn decode<T: ZByteReaderTrait>(
+        &mut self, decoder: &mut JpegDecoder<T>, stripe: usize,
+        output: &mut McuDecodeOutput<'_, '_>,
+    ) -> Result<(), DecodeErrors> {
+        let scaled = matches!(output, McuDecodeOutput::Scaled(_));
+        if self.terminated && !scaled {
+            decoder.stream.set_position(self.end)?;
+            decoder.fill_remaining_pixels(output, 0);
+            return Ok(());
+        }
+        if stripe == 0 {
+            if !scaled {
+                decoder.set_upsampling();
+            }
+            if matches!(
+                decoder.info.sample_ratio,
+                crate::components::SampleRatios::HV | crate::components::SampleRatios::V
+            ) && decoder.input_colorspace.num_components() > 1
+                && decoder.options.jpeg_get_out_colorspace().num_components() == 1
+            {
+                decoder.coeff = 2;
+            }
+        }
+        for ((c, buffer), seen) in decoder.components.iter().zip(&mut self.blocks).zip(self.seen) {
+            if !seen && !decoder.is_progressive && !scaled {
+                continue;
+            }
+            buffer.resize(c.width_stride * c.vertical_sample * 8, 0);
+            buffer.fill(0);
+        }
+        #[cfg(feature = "arith")]
+        if decoder.is_arithmetic {
+            self.advance::<_, crate::bitstream_arith::BitStreamArithmetic>(decoder, stripe, scaled)?;
+        } else {
+            self.advance::<_, BitStreamHuffman>(decoder, stripe, scaled)?;
+        }
+        #[cfg(not(feature = "arith"))]
+        self.advance::<_, BitStreamHuffman>(decoder, stripe, scaled)?;
+        let mut scratch = core::mem::take(&mut decoder.upsampler_scratch);
+        let result = decoder.render_progressive_rows(&self.blocks, output, &mut scratch, stripe);
+        decoder.upsampler_scratch = scratch;
+        if stripe + 1 == decoder.mcu_y {
+            decoder.stream.set_position(self.end)?;
+        }
+        result
+    }
+
+    fn advance<T: ZByteReaderTrait, B: BitStream>(
+        &mut self, decoder: &mut JpegDecoder<T>, stripe: usize, scaled: bool,
+    ) -> Result<(), DecodeErrors> {
+        let last = self.scans.len() - 1;
+        let mut stop_remaining = false;
+        for (i, scan) in self.scans.iter_mut().enumerate() {
+            decoder.check_cancelled()?;
+            if scan.cursor.stopped || stop_remaining {
+                if !decoder.is_progressive && !scaled {
+                    for &k in &scan.sos.z_order[..usize::from(scan.sos.num_scans)] {
+                        self.blocks[k].clear();
+                    }
+                }
+                let mut cursor = scan.cursor;
+                cursor.stopped = true;
+                scan.pending = Some(cursor);
+                continue;
+            }
+            let partial = self.truncated && i == last;
+            let mut stopped = false;
+            decoder.stream.set_position(scan.cursor.position)?;
+            decoder.apply_sos(scan.sos);
+            decoder.restart_interval = scan.restart;
+            decoder.todo = scan.cursor.todo;
+            for (component, &prediction) in
+                decoder.components.iter_mut().zip(&scan.cursor.predictions)
+            {
+                (component.dc_pred, component.dc_diff) = prediction;
+            }
+            let mut entropy =
+                B::new_progressive(scan.sos.succ_low, scan.sos.spec_start, scan.sos.spec_end);
+            entropy.set_strict(decoder.options.strict_mode());
+            entropy.restore_snapshot(scan.cursor.entropy);
+            #[cfg(feature = "arith")]
+            if let Some(contexts) = &scan.arithmetic {
+                decoder.entropy_tables.dc_arithmetic = contexts[0].dc;
+                decoder.entropy_tables.ac_arithmetic = contexts[0].ac;
+            }
+            let lenient = !decoder.options.strict_mode();
+            let tables = self.tables.get_mut(scan.table_bank).map(Box::as_mut);
+            if decoder.is_progressive {
+                match decoder.parse_progressive_rows(
+                    &mut entropy,
+                    &mut self.blocks,
+                    None,
+                    false,
+                    &mut ScanRows {
+                        stripe: Some(stripe),
+                        tables,
+                    },
+                ) {
+                    Err(DecodeErrors::Cancelled) => return Err(DecodeErrors::Cancelled),
+                    Err(DecodeErrors::IoErrors(io)) if !io.is_recoverable_eof() => {
+                        return Err(DecodeErrors::IoErrors(io));
+                    }
+                    Err(_) if lenient => {
+                        stopped = true;
+                        stop_remaining = true;
+                    }
+                    result => result?,
+                }
+            } else {
+                match decoder.decode_sequential_strip(
+                    &mut entropy,
+                    &mut self.blocks,
+                    stripe,
+                    tables,
+                ) {
+                    Err(e)
+                        if (partial
+                            && (e.is_recoverable_eof()
+                                || matches!(
+                                    e,
+                                    DecodeErrors::Format(_)
+                                        | DecodeErrors::FormatStatic(_)
+                                        | DecodeErrors::HuffmanDecode(_)
+                                        | DecodeErrors::ArithmeticDecode(_)
+                                ) && decoder.stream.eof()?))
+                            || (lenient
+                                && (entropy.marker().is_some()
+                                    || entropy.consumed_marker_padding())
+                                && matches!(
+                                    e,
+                                    DecodeErrors::Format(_)
+                                        | DecodeErrors::FormatStatic(_)
+                                        | DecodeErrors::HuffmanDecode(_)
+                                        | DecodeErrors::ArithmeticDecode(_)
+                                )) =>
+                    {
+                        if !scaled {
+                            for &k in &scan.sos.z_order[..usize::from(scan.sos.num_scans)] {
+                                self.blocks[k].clear();
+                            }
+                        }
+                        stopped = true;
+                    }
+                    result => result?,
+                }
+            }
+            if !lenient && (entropy.consumed_marker_padding() || entropy.consumed_past_end()) {
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            if !partial && !decoder.is_progressive && entropy.consumed_past_end() {
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            #[cfg(feature = "arith")]
+            if let Some(contexts) = &mut scan.arithmetic {
+                contexts[1] = ArithmeticContexts {
+                    dc: decoder.entropy_tables.dc_arithmetic,
+                    ac: decoder.entropy_tables.ac_arithmetic,
+                };
+            }
+            let predictions = core::array::from_fn(|i| {
+                decoder
+                    .components
+                    .get(i)
+                    .map_or((0, 0), |c| (c.dc_pred, c.dc_diff))
+            });
+            scan.pending = Some(ScanCursor {
+                stopped,
+                position: decoder.stream_position()?,
+                todo: decoder.todo,
+                predictions,
+                entropy: entropy.snapshot_state(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl<T: ZByteReaderTrait> JpegDecoder<T> {
+    fn decode_sequential_strip<B: BitStream>(
+        &mut self, entropy: &mut B, blocks: &mut [Vec<i16>; MAX_COMPONENTS], stripe: usize,
+        mut tables: Option<&mut EntropyTables>,
+    ) -> Result<(), DecodeErrors> {
+        let single = self.num_scans == 1;
+        let c = &self.components[self.z_order[0]];
+        let (width, height, rows) = if single {
+            (
+                (usize::from(self.width()) * c.horizontal_sample).div_ceil(self.h_max * 8),
+                (usize::from(self.height()) * c.vertical_sample).div_ceil(self.v_max * 8),
+                c.vertical_sample,
+            )
+        } else {
+            (self.mcu_x, self.mcu_y, 1)
+        };
+        let base = stripe * rows;
+        for y in base..(base + rows).min(height) {
+            if entropy.consumed_past_end() {
+                return Err(DecodeErrors::ExhaustedData);
+            }
+            self.check_cancelled()?;
+            for x in 0..width {
+                for &k in &self.z_order[..usize::from(self.num_scans)] {
+                    let c = &mut self.components[k];
+                    let (dc, ac) = B::get_dc_ac_tables(
+                        tables.as_deref_mut().unwrap_or(&mut self.entropy_tables),
+                        c.dc_huff_table,
+                        c.ac_huff_table,
+                    )?;
+                    let (h, v) =
+                        if single { (1, 1) } else { (c.horizontal_sample, c.vertical_sample) };
+                    for dy in 0..v {
+                        for dx in 0..h {
+                            let mut block = [0; 64];
+                            entropy.decode_mcu_block(
+                                &mut self.stream,
+                                dc,
+                                ac,
+                                &[1; 64],
+                                &mut block,
+                                &mut c.dc_pred,
+                                &mut c.dc_diff,
+                            )?;
+                            let offset =
+                                64 * (((y - base) * v + dy) * (c.width_stride / 8) + x * h + dx);
+                            for (dest, value) in
+                                blocks[k][offset..offset + 64].iter_mut().zip(block)
+                            {
+                                *dest = i16::try_from(value).map_err(|_| {
+                                    DecodeErrors::FormatStatic(
+                                        "Sequential coefficient out of range",
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                }
+                self.finish_progressive_mcu(entropy, y + 1 < height || x + 1 < width)?;
+            }
+        }
+        self.check_marker_padding(entropy)
+    }
+}

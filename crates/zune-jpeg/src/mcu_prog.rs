@@ -29,6 +29,28 @@ use crate::misc::{calculate_padded_width, setup_component_params};
 const PROGRESSIVE_CHECKPOINT_ROW_INTERVAL: usize = 8;
 const SMOOTHING_COEFFICIENTS: [usize; 10] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24];
 
+pub(crate) struct ScanRows<'a> {
+    pub(crate) stripe: Option<usize>,
+    pub(crate) tables: Option<&'a mut crate::decoder::EntropyTables>,
+}
+
+impl ScanRows<'_> {
+    fn bounds(&self, vertical: usize, height: usize) -> (usize, usize) {
+        let start = self.stripe.unwrap_or(0) * vertical;
+        (
+            start,
+            self.stripe
+                .map_or(height, |_| (start + vertical).min(height)),
+        )
+    }
+
+    fn tables<'a>(
+        &'a mut self, current: &'a mut crate::decoder::EntropyTables,
+    ) -> &'a mut crate::decoder::EntropyTables {
+        self.tables.as_deref_mut().unwrap_or(current)
+    }
+}
+
 fn progressive_input_available<B: BitStream>(stream: &B) -> bool {
     // Refill records EOF after reading the last real byte, then appends zero
     // bytes for lookahead. Those buffered real bits still belong to this scan.
@@ -260,7 +282,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.reset_params();
         }
 
-        if self.is_interleaved {
+        if self.is_interleaved && !matches!(output, McuDecodeOutput::Scaled(_)) {
             // this helps us catch component errors.
             self.set_upsampling();
         }
@@ -633,7 +655,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
     }
 
-    fn accept_progressive_precision(&mut self) {
+    pub(crate) fn accept_progressive_precision(&mut self) {
         self.progressive_last_good_row = self.progressive_scan_last_good_row;
         let first_scan = self
             .components
@@ -773,6 +795,23 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        self.parse_progressive_rows(
+            stream,
+            buffer,
+            fine_resume,
+            require_real_dc,
+            &mut ScanRows {
+                stripe: None,
+                tables: None,
+            },
+        )
+    }
+
+    pub(crate) fn parse_progressive_rows<B: BitStream>(
+        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS],
+        fine_resume: Option<&ProgressiveFineCheckpoint>, require_real_dc: bool,
+        rows: &mut ScanRows<'_>,
+    ) -> Result<(), DecodeErrors> {
         if usize::from(self.num_scans) > self.input_colorspace.num_components() {
             return Err(DecodeErrors::Format(format!(
                 "Number of scans {} cannot be greater than number of components, {}",
@@ -802,15 +841,20 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     let resume_position =
                         fine_resume.map(|checkpoint| (checkpoint.mcu_row, checkpoint.mcu_col));
                     self.parse_dc_first_non_interleaved(
-                        stream, buffer, k, resume_position, require_real_dc,
+                        stream,
+                        buffer,
+                        k,
+                        resume_position,
+                        require_real_dc,
+                        rows,
                     )?;
                 } else {
-                    self.parse_dc_refine_non_interleaved(stream, buffer, k)?;
+                    self.parse_dc_refine_non_interleaved(stream, buffer, k, rows)?;
                 }
             } else if self.succ_high == 0 {
-                self.parse_ac_first_non_interleaved(stream, buffer, k)?;
+                self.parse_ac_first_non_interleaved(stream, buffer, k, rows)?;
             } else {
-                self.parse_ac_refine_non_interleaved(stream, buffer, k)?;
+                self.parse_ac_refine_non_interleaved(stream, buffer, k, rows)?;
             }
         } else {
             if self.spec_end != 0 {
@@ -828,17 +872,24 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     )));
                 }
                 let component = &mut self.components[n];
-                let _ = B::get_dc_table(&mut self.entropy_tables, component.dc_huff_table)?;
+                let _ = B::get_dc_table(
+                    rows.tables(&mut self.entropy_tables),
+                    component.dc_huff_table,
+                )?;
             }
 
             if self.succ_high == 0 {
                 let resume_position =
                     fine_resume.map(|checkpoint| (checkpoint.mcu_row, checkpoint.mcu_col));
                 self.parse_dc_first_interleaved(
-                    stream, buffer, resume_position, require_real_dc,
+                    stream,
+                    buffer,
+                    resume_position,
+                    require_real_dc,
+                    rows,
                 )?;
             } else {
-                self.parse_dc_refine_interleaved(stream, buffer)?;
+                self.parse_dc_refine_interleaved(stream, buffer, rows)?;
             }
         }
         self.check_marker_padding(stream)
@@ -856,15 +907,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     fn parse_dc_first_non_interleaved<B: BitStream>(
         &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize,
-        resume_position: Option<(usize, usize)>, require_real_dc: bool
+        resume_position: Option<(usize, usize)>, require_real_dc: bool, rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
+        let (base, end) = rows.bounds(self.components[k].vertical_sample, mcu_height);
         let dc_pos = self.components[k].dc_huff_table % MAX_COMPONENTS;
         let width_stride = self.components[k].width_stride / 8;
         let (resume_row, resume_col) = resume_position.unwrap_or((0, 0));
 
         let mut cancel = self.cancel_debounced(mcu_width);
-        for i in resume_row..mcu_height {
+        for i in resume_row.max(base)..end {
             if progressive_input_available(stream) {
                 self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
             }
@@ -878,12 +930,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 if !progressive_input_available(stream) {
                     return Ok(());
                 }
-                let start = 64 * (j + i * width_stride);
+                let start = 64 * (j + (i - base) * width_stride);
                 let dc_pred_opt: Option<&mut i16> = buffer[k].get_mut(start);
 
                 if let Some(dc_pred) = dc_pred_opt {
                     self.decode_progressive_dc_first(
-                        stream, dc_pred, k, dc_pos, require_real_dc,
+                        stream,
+                        dc_pred,
+                        k,
+                        dc_pos,
+                        require_real_dc,
+                        rows,
                     )?;
 
                     self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
@@ -895,14 +952,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_dc_refine_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize
+        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize,
+        rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
+        let (base, end) = rows.bounds(self.components[k].vertical_sample, mcu_height);
         let width_stride = self.components[k].width_stride / 8;
         let component_buffer = &mut buffer[k];
 
         let mut cancel = self.cancel_debounced(mcu_width);
-        for i in 0..mcu_height {
+        for i in base..end {
             if progressive_input_available(stream) {
                 self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
             }
@@ -910,7 +969,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 return Err(DecodeErrors::Cancelled);
             }
             for j in 0..mcu_width {
-                let start = 64 * (j + i * width_stride);
+                let start = 64 * (j + (i - base) * width_stride);
                 let dc_pred_id: Option<&mut i16> = component_buffer.get_mut(start);
 
                 if let Some(dc_pred) = dc_pred_id {
@@ -923,14 +982,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_ac_first_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize
+        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize,
+        rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
+        let (base, end) = rows.bounds(self.components[k].vertical_sample, mcu_height);
         let ac_pos = self.components[k].ac_huff_table;
         let component_buffer_data = &mut buffer[k];
 
         let mut cancel = self.cancel_debounced(mcu_width);
-        for i in 0..mcu_height {
+        for i in base..end {
             if progressive_input_available(stream) {
                 self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
             }
@@ -942,7 +1003,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     // handle EOB runs here.
                     *stream.eob_run() -= 1;
                 } else {
-                    let start = 64 * (j + i * (self.components[k].width_stride / 8));
+                    let start = 64 * (j + (i - base) * (self.components[k].width_stride / 8));
 
                     let data: &mut [i16; 64] = component_buffer_data
                         .get_mut(start..start + 64)
@@ -950,9 +1011,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         .try_into()
                         .unwrap();
 
-                    let ac_table = B::get_ac_table(&mut self.entropy_tables, ac_pos)?;
+                    let ac_table = B::get_ac_table(rows.tables(&mut self.entropy_tables), ac_pos)?;
                     if !stream.decode_mcu_ac_first(&mut self.stream, ac_table, data)? {
-                        if self.options.strict_mode() {
+                        if rows.stripe.is_some() || self.options.strict_mode() {
                             return Err(DecodeErrors::FormatStatic("Invalid progressive AC code"));
                         }
                         return Ok(());
@@ -966,15 +1027,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_ac_refine_non_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize
+        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], k: usize,
+        rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
+        let (base, end) = rows.bounds(self.components[k].vertical_sample, mcu_height);
         let ac_pos = self.components[k].ac_huff_table;
         let component_buffer_data = &mut buffer[k];
         let width_stride = self.components[k].width_stride / 8;
 
         let mut cancel = self.cancel_debounced(mcu_width);
-        for i in 0..mcu_height {
+        for i in base..end {
             if progressive_input_available(stream) {
                 self.progressive_scan_last_good_row = i / self.components[k].vertical_sample;
             }
@@ -982,14 +1045,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 return Err(DecodeErrors::Cancelled);
             }
             for j in 0..mcu_width {
-                let start = 64 * (j + i * width_stride);
+                let start = 64 * (j + (i - base) * width_stride);
                 let data: &mut [i16; 64] = component_buffer_data
                     .get_mut(start..start + 64)
                     .ok_or(DecodeErrors::FormatStatic("Slice to Small"))?
                     .try_into()
                     .unwrap();
 
-                let ac_table = B::get_ac_table(&mut self.entropy_tables, ac_pos)?;
+                let ac_table = B::get_ac_table(rows.tables(&mut self.entropy_tables), ac_pos)?;
                 stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data)?;
 
                 self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
@@ -1000,11 +1063,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     fn parse_dc_first_interleaved<B: BitStream>(
         &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS],
-        resume_position: Option<(usize, usize)>, require_real_dc: bool
+        resume_position: Option<(usize, usize)>, require_real_dc: bool, rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
         let mut cancel = self.cancel_debounced(self.mcu_x);
         let (resume_row, resume_col) = resume_position.unwrap_or((0, 0));
-        for i in resume_row..self.mcu_y {
+        let (base, end) = rows.bounds(1, self.mcu_y);
+        for i in resume_row.max(base)..end {
             if progressive_input_available(stream) {
                 self.progressive_scan_last_good_row = i;
             }
@@ -1025,7 +1089,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     for v_samp in 0..vertical {
                         for h_samp in 0..horizontal {
                             let x2 = j * horizontal + h_samp;
-                            let y2 = i * vertical + v_samp;
+                            let y2 = (i - base) * vertical + v_samp;
                             let position = 64 * (x2 + y2 * stride / 8);
 
                             let Some(data) = buffer[n].get_mut(position) else {
@@ -1033,7 +1097,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             };
 
                             self.decode_progressive_dc_first(
-                                stream, data, n, dc_pos, require_real_dc,
+                                stream,
+                                data,
+                                n,
+                                dc_pos,
+                                require_real_dc,
+                                rows,
                             )?;
                         }
                     }
@@ -1047,9 +1116,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     fn decode_progressive_dc_first<B: BitStream>(
         &mut self, stream: &mut B, value: &mut i16, index: usize, dc_pos: usize,
-        require_real_dc: bool
+        require_real_dc: bool, rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
-        let dc_table = B::get_dc_table(&mut self.entropy_tables, dc_pos)?;
+        let dc_table = B::get_dc_table(rows.tables(&mut self.entropy_tables), dc_pos)?;
         let component = &mut self.components[index];
         let (mut prediction, mut difference) = (component.dc_pred, component.dc_diff);
         let mut decoded = *value;
@@ -1073,10 +1142,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     }
 
     fn parse_dc_refine_interleaved<B: BitStream>(
-        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS]
+        &mut self, stream: &mut B, buffer: &mut [Vec<i16>; MAX_COMPONENTS], rows: &mut ScanRows<'_>,
     ) -> Result<(), DecodeErrors> {
         let mut cancel = self.cancel_debounced(self.mcu_x);
-        for i in 0..self.mcu_y {
+        let (base, end) = rows.bounds(1, self.mcu_y);
+        for i in base..end {
             if progressive_input_available(stream) {
                 self.progressive_scan_last_good_row = i;
             }
@@ -1091,7 +1161,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     for v_samp in 0..component.vertical_sample {
                         for h_samp in 0..component.horizontal_sample {
                             let x2 = j * component.horizontal_sample + h_samp;
-                            let y2 = i * component.vertical_sample + v_samp;
+                            let y2 = (i - base) * component.vertical_sample + v_samp;
                             let position = 64 * (x2 + y2 * component.width_stride / 8);
 
                             let Some(data) = buffer[n].get_mut(position) else {
@@ -1113,7 +1183,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(())
     }
 
-    fn finish_progressive_mcu<B: BitStream>(
+    pub(crate) fn finish_progressive_mcu<B: BitStream>(
         &mut self, stream: &mut B, more_mcus: bool,
     ) -> Result<(), DecodeErrors> {
         self.todo -= 1;
@@ -1174,11 +1244,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(handled_restart)
     }
 
-    #[allow(clippy::too_many_lines)]
-    #[allow(clippy::needless_range_loop, clippy::cast_sign_loss)]
     fn finish_progressive_decoding(
         &mut self, block: &[Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
         upsampler_scratch_space: &mut Vec<i16>
+    ) -> Result<(), DecodeErrors> {
+        self.render_progressive_rows(block, output, upsampler_scratch_space, 0)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::needless_range_loop,
+        clippy::cast_sign_loss
+    )]
+    pub(crate) fn render_progressive_rows(
+        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], output: &mut McuDecodeOutput<'_, '_>,
+        upsampler_scratch_space: &mut Vec<i16>, first: usize,
     ) -> Result<(), DecodeErrors> {
         // Raw output must not publish never-seen channels as neutral ones,
         // even at final EOF. Preserve the packed decoder's legacy best-effort
@@ -1224,7 +1304,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         };
 
         // Size of our output image(width*height)
-        let is_hv = usize::from(self.is_interleaved);
+        let scaled = matches!(output, McuDecodeOutput::Scaled(_));
+        let is_hv = usize::from(self.is_interleaved && !scaled);
         let upsampler_scratch_size = is_hv
             * self
                 .components
@@ -1275,7 +1356,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                if comp.raw_coeff.len() != len {
+                if !scaled && comp.raw_coeff.len() != len {
                     comp.raw_coeff.resize(len, 0);
                 }
             } else {
@@ -1301,6 +1382,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 if !component.needed {
                     continue 'component;
                 }
+                if !self.is_progressive && block[position].is_empty() {
+                    // Packed sequential decode leaves missing components at zero.
+                    component.raw_coeff.fill(0);
+                    continue;
+                }
                 let qt_table = &component.quantization_table;
                 let smoothing = smoothing_enabled.then(|| ProgressiveSmoothing {
                     blocks: &block[position],
@@ -1324,7 +1410,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 let step = component.width_stride * component.vertical_sample * 8;
                 // where we will be reading our pixels from.
-                let start = i * step;
+                let start = (i - first) * step;
 
                 let slice = block[position]
                     .get(start..start + step)
