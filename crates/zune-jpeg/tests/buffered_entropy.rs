@@ -144,44 +144,65 @@ fn indexed_pixels<T: ZByteReaderTrait>(decoder: &mut JpegDecoder<T>, expected: &
     assert_eq!(decoder.eoi_offset(), Some(JPEG.len()));
 }
 
+fn indexed_marker_splits() -> impl Iterator<Item = usize> {
+    let first_scan = JPEG.windows(2).position(|p| p == [0xff, 0xda]).unwrap();
+    JPEG.windows(2)
+        .enumerate()
+        .skip(first_scan + 2)
+        .filter_map(|(i, pair)| matches!(pair, [0xff, 0xc4 | 0xda | 0xd9]).then_some(i + 1))
+}
+
 #[test]
 fn indexed_marker_buffer_boundaries() {
     let expected = strict(ZCursor::new(JPEG)).decode().unwrap();
-    let first_scan = JPEG.windows(2).position(|p| p == [0xff, 0xda]).unwrap();
     // Rendering revisits each indexed scan per strip. Bound the total at
     // the worst observed split for each capacity, including those rereads.
     for (cap, ceiling) in CAPACITIES
         .into_iter()
         .zip([5168, 5221, 5242, 5449, 6800, 78791])
     {
-        for (i, pair) in JPEG.windows(2).enumerate().skip(first_scan + 2) {
-            if matches!(pair, [0xff, 0xc4 | 0xda | 0xd9]) {
-                let mut decoder = strict(buffered(JPEG, cap, i + 1));
-                indexed_pixels(&mut decoder, &expected);
-                let bytes = decoder.into_inner().into_inner().bytes_read;
-                assert!(
-                    bytes <= ceiling,
-                    "split {} capacity {cap} read {bytes}",
-                    i + 1
-                );
-            }
+        for boundary in indexed_marker_splits() {
+            let mut decoder = strict(buffered(JPEG, cap, boundary));
+            indexed_pixels(&mut decoder, &expected);
+            let bytes = decoder.into_inner().into_inner().bytes_read;
+            assert!(
+                bytes <= ceiling,
+                "split {boundary} capacity {cap} read {bytes}"
+            );
         }
     }
 }
 
 struct Unbuffered<'a> {
     inner: Cursor<&'a [u8]>,
+    fault: usize,
+    boundary: usize,
     peeks: usize,
     bytes: usize,
+}
+
+impl<'a> Unbuffered<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            inner: Cursor::new(data),
+            bytes: 0,
+            peeks: 0,
+            fault: usize::MAX,
+            boundary: 0,
+        }
+    }
 }
 
 impl ZByteReaderTrait for Unbuffered<'_> {
     fn read_byte_no_error(&mut self) -> u8 {
         let mut byte = [0];
-        self.read_bytes(&mut byte).unwrap();
+        let _ = self.read_bytes(&mut byte);
         byte[0]
     }
     fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+        if buf.len() > self.fault.saturating_sub(self.inner.position() as usize) {
+            return Err(ZByteIoError::Generic("injected read fault"));
+        }
         let remaining = self
             .inner
             .get_ref()
@@ -191,7 +212,13 @@ impl ZByteReaderTrait for Unbuffered<'_> {
         self.inner.read_exact_bytes(buf)
     }
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
-        let count = self.inner.read_bytes(buf)?;
+        let pos = self.inner.position() as usize;
+        if pos >= self.fault {
+            return Err(ZByteIoError::Generic("injected read fault"));
+        }
+        let end = if pos < self.boundary { self.boundary.min(self.fault) } else { self.fault };
+        let len = buf.len().min(end - pos);
+        let count = self.inner.read_bytes(&mut buf[..len])?;
         self.bytes += count;
         Ok(count)
     }
@@ -224,11 +251,7 @@ impl ZByteReaderTrait for Unbuffered<'_> {
 fn unbuffered_entropy_and_strip_index_do_not_peek_then_reread() {
     let expected = strict(ZCursor::new(JPEG)).decode().unwrap();
     for indexed in [false, true] {
-        let mut decoder = strict(Unbuffered {
-            inner: Cursor::new(JPEG),
-            bytes: 0,
-            peeks: 0,
-        });
+        let mut decoder = strict(Unbuffered::new(JPEG));
         if indexed {
             indexed_pixels(&mut decoder, &expected);
         } else {
@@ -242,5 +265,36 @@ fn unbuffered_entropy_and_strip_index_do_not_peek_then_reread() {
             "indexed={indexed} read {} bytes",
             input.bytes
         );
+    }
+}
+
+#[test]
+fn speculative_read_fault_at_eoi() {
+    let expected = strict(ZCursor::new(JPEG)).decode().unwrap();
+    let mut source = Unbuffered::new(JPEG);
+    source.fault = JPEG.len();
+    let mut decoder = strict(source);
+    assert_eq!(decoder.decode().unwrap(), expected);
+    assert_eq!(decoder.eoi_offset(), Some(JPEG.len()));
+
+    let mut source = Unbuffered::new(JPEG);
+    source.fault = JPEG.len() - 1;
+    let err = strict(source).decode().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            zune_jpeg::errors::DecodeErrors::IoErrors(ZByteIoError::Generic("injected read fault"))
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn indexed_unbuffered_short_reads_split_marker_pairs() {
+    let expected = strict(ZCursor::new(JPEG)).decode().unwrap();
+    for boundary in indexed_marker_splits() {
+        let mut source = Unbuffered::new(JPEG);
+        source.boundary = boundary;
+        indexed_pixels(&mut strict(source), &expected);
     }
 }

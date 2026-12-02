@@ -173,10 +173,13 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     ///  - num: The number of bytes to skip.
     ///
     /// # Returns
-    ///  - `Ok(u64)`: The new position from the start of the stream.
+    ///  - `Ok(u64)`: Zero for an empty skip, otherwise the new stream position.
     ///  - `Error` If something went wrong
     #[inline(always)]
     pub fn skip(&mut self, num: usize) -> Result<u64, ZByteIoError> {
+        if num == 0 {
+            return Ok(0);
+        }
         self.inner.z_seek(ZSeekFrom::Current(i64::try_from(num)?))
     }
     /// Move back from current position to a previous
@@ -265,9 +268,11 @@ impl<T: ZByteReaderTrait> ZReader<T> {
             });
             // An unreadable current range can still be skipped to peek at the target.
             if resident.is_err() || !copied {
+                let origin = self.inner.z_position().ok();
                 self.inner.z_seek(ZSeekFrom::Current(offset))?;
                 let result = self.inner.peek_exact_bytes(&mut self.temp_buffer);
-                self.inner.z_seek(ZSeekFrom::Current(-offset))?;
+                self.inner
+                    .z_seek(origin.map_or(ZSeekFrom::Current(-offset), ZSeekFrom::Start))?;
                 result?;
             }
         }

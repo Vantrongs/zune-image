@@ -327,7 +327,7 @@ impl BitStreamHuffman {
         let mut plain_word = true;
         for i in 0..4 {
             let past_end = reader.eof()?;
-            let byte = reader.read_u8();
+            let byte = if past_end { reader.read_u8() } else { reader.read_u8_err()? };
             plain_word &= !past_end && byte != 0xff;
             // Four real, unstuffed bytes form a complete fast-path word even if
             // split across buffers. Ending exactly there is not an overread.
@@ -340,8 +340,9 @@ impl BitStreamHuffman {
                 let code = loop {
                     // A missing stuffing byte cannot establish whether the FF is
                     // data or a marker. Retrying must not publish that MCU.
-                    self.stuffed_past_end |= reader.eof()?;
-                    let next = reader.read_u8();
+                    let past_end = reader.eof()?;
+                    self.stuffed_past_end |= past_end;
+                    let next = if past_end { reader.read_u8() } else { reader.read_u8_err()? };
                     if next != 0xff {
                         break next;
                     }
@@ -802,8 +803,8 @@ impl BitStream for BitStreamHuffman {
                             return self.refill_bytes(reader);
                         }
                     }
-                    Err(e) if e.is_recoverable_eof() => return self.refill_bytes(reader),
-                    Err(e) => return Err(e.into()),
+                    // The marker can end before the byte that failed lookahead.
+                    Err(_) => return self.refill_bytes(reader),
                 },
                 Some(_) => (),
             }

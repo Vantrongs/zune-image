@@ -55,7 +55,7 @@ impl<T: AsRef<[u8]>>  ZCursor<T> {
     #[inline(always)]
     pub (crate) fn read_byte_no_error_impl(&mut self) -> u8 {
         let byte = self.stream.as_ref().get(self.position).unwrap_or(&0);
-        self.position += 1;
+        self.position = self.position.saturating_add(1);
         *byte
     }
     #[inline(always)]
@@ -105,15 +105,9 @@ impl<T: AsRef<[u8]>>  ZCursor<T> {
 
     #[inline(always)]
     pub (crate) fn peek_bytes_impl(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
-        let stream_end = self.stream.as_ref().len();
-
-        let start = core::cmp::min(self.position, stream_end);
-        let end = core::cmp::min(self.position + buf.len(), stream_end);
-
-        let slice = self.stream.as_ref().get(start..end).unwrap();
-        buf[..slice.len()].copy_from_slice(slice);
-        let len = slice.len();
-
+        let remaining = self.split().1;
+        let len = remaining.len().min(buf.len());
+        buf[..len].copy_from_slice(&remaining[..len]);
         Ok(len)
     }
 

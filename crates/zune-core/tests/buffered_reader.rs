@@ -148,3 +148,64 @@ fn cold_skip_never_reads() {
     assert_eq!(reader.skip(5).unwrap(), 5);
     assert_eq!(reader.position().unwrap(), 5);
 }
+
+struct SeekProbe {
+    inner: Cursor<&'static [u8]>,
+    calls: usize,
+    fail_rollback: bool,
+}
+impl Read for SeekProbe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.calls += 1;
+        self.inner.read(buf)
+    }
+}
+impl Seek for SeekProbe {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.calls += 1;
+        if self.inner.position() >= 8
+            && matches!(pos, SeekFrom::Current(n) if n < 0)
+            && self.fail_rollback
+        {
+            self.fail_rollback = false;
+            return Err(std::io::Error::other("rollback failed"));
+        }
+        self.inner.seek(pos)
+    }
+}
+fn probe() -> BufReader<SeekProbe> {
+    BufReader::with_capacity(
+        3,
+        SeekProbe {
+            inner: Cursor::new(b"abcdefghij"),
+            calls: 0,
+            fail_rollback: false,
+        },
+    )
+}
+
+#[test]
+fn zero_skip_preserves_buffer_without_io() {
+    let mut buf = probe();
+    buf.fill_buf().unwrap();
+    buf.consume(1);
+    let calls = buf.get_ref().calls;
+    let mut reader = ZReader::new(buf);
+    assert_eq!(reader.skip(0).unwrap(), 0);
+    let mut buf = reader.consume();
+    assert_eq!(buf.get_ref().calls, calls);
+    assert_eq!(buf.buffer(), b"bc");
+    assert_eq!(buf.stream_position().unwrap(), 1);
+}
+
+#[test]
+fn cross_buffer_peek_recovers_position_after_inner_rollback_fails() {
+    let mut buf = probe();
+    buf.get_mut().fail_rollback = true;
+    let mut reader = ZReader::new(buf);
+    reader.skip(1).unwrap();
+    let err = reader.peek_at(2, 5).unwrap_err();
+    assert!(matches!(err, ZByteIoError::StdIoError(e) if e.to_string() == "rollback failed"));
+    assert_eq!(reader.position().unwrap(), 1);
+    assert_eq!(reader.read_u8_err().unwrap(), b'b');
+}
