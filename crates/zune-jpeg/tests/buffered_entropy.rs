@@ -3,7 +3,7 @@
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 
 use sha2::{Digest, Sha256};
-use zune_core::bytestream::{ZByteReaderTrait, ZCursor};
+use zune_core::bytestream::{ZByteIoError, ZByteReaderTrait, ZCursor, ZSeekFrom};
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
@@ -123,5 +123,124 @@ fn strict_scan_end_parity() {
         let mut decoder = strict(buffered(&trailing, cap, 0));
         assert_eq!(Sha256::digest(decoder.decode().unwrap()), expected);
         assert_eq!(decoder.eoi_offset(), Some(JPEG.len()));
+    }
+}
+
+fn indexed_pixels<T: ZByteReaderTrait>(decoder: &mut JpegDecoder<T>, expected: &[u8]) {
+    use zune_jpeg::{ScanlineReadStatus, ScanlineStatus};
+    let mut session = decoder.scanline_output_complete();
+    assert_eq!(session.start().unwrap(), ScanlineStatus::Ready);
+    let stride = session.output_row_bytes().unwrap();
+    let mut row = vec![0; stride];
+    for reference in expected.chunks_exact(stride) {
+        assert_eq!(
+            session.read_scanlines(&mut row, stride).unwrap(),
+            ScanlineReadStatus::RowsProcessed { rows: 1 }
+        );
+        assert_eq!(row, reference);
+    }
+    assert_eq!(session.finish().unwrap(), ScanlineStatus::Complete);
+    drop(session);
+    assert_eq!(decoder.eoi_offset(), Some(JPEG.len()));
+}
+
+#[test]
+fn indexed_marker_buffer_boundaries() {
+    let expected = strict(ZCursor::new(JPEG)).decode().unwrap();
+    let first_scan = JPEG.windows(2).position(|p| p == [0xff, 0xda]).unwrap();
+    // Rendering revisits each indexed scan per strip. Bound the total at
+    // the worst observed split for each capacity, including those rereads.
+    for (cap, ceiling) in CAPACITIES
+        .into_iter()
+        .zip([5168, 5221, 5242, 5449, 6800, 78791])
+    {
+        for (i, pair) in JPEG.windows(2).enumerate().skip(first_scan + 2) {
+            if matches!(pair, [0xff, 0xc4 | 0xda | 0xd9]) {
+                let mut decoder = strict(buffered(JPEG, cap, i + 1));
+                indexed_pixels(&mut decoder, &expected);
+                let bytes = decoder.into_inner().into_inner().bytes_read;
+                assert!(
+                    bytes <= ceiling,
+                    "split {} capacity {cap} read {bytes}",
+                    i + 1
+                );
+            }
+        }
+    }
+}
+
+struct Unbuffered<'a> {
+    inner: Cursor<&'a [u8]>,
+    peeks: usize,
+    bytes: usize,
+}
+
+impl ZByteReaderTrait for Unbuffered<'_> {
+    fn read_byte_no_error(&mut self) -> u8 {
+        let mut byte = [0];
+        self.read_bytes(&mut byte).unwrap();
+        byte[0]
+    }
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+        let remaining = self
+            .inner
+            .get_ref()
+            .len()
+            .saturating_sub(self.inner.position() as usize);
+        self.bytes += buf.len().min(remaining);
+        self.inner.read_exact_bytes(buf)
+    }
+    fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
+        let count = self.inner.read_bytes(buf)?;
+        self.bytes += count;
+        Ok(count)
+    }
+    fn peek_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
+        self.peeks += 1;
+        let n = self.read_bytes(buf)?;
+        self.inner.seek(SeekFrom::Current(-(n as i64)))?;
+        Ok(n)
+    }
+    fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
+        self.inner.peek_exact_bytes(buf)
+    }
+    fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
+        self.inner.z_seek(from)
+    }
+    fn z_position(&mut self) -> Result<u64, ZByteIoError> {
+        self.inner.z_position()
+    }
+    fn is_eof(&mut self) -> Result<bool, ZByteIoError> {
+        self.inner.is_eof()
+    }
+    fn read_remaining(&mut self, buf: &mut Vec<u8>) -> Result<usize, ZByteIoError> {
+        let count = self.inner.read_remaining(buf)?;
+        self.bytes += count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn unbuffered_entropy_and_strip_index_do_not_peek_then_reread() {
+    let expected = strict(ZCursor::new(JPEG)).decode().unwrap();
+    for indexed in [false, true] {
+        let mut decoder = strict(Unbuffered {
+            inner: Cursor::new(JPEG),
+            bytes: 0,
+            peeks: 0,
+        });
+        if indexed {
+            indexed_pixels(&mut decoder, &expected);
+        } else {
+            assert_eq!(decoder.decode().unwrap(), expected);
+        }
+        let input = decoder.into_inner();
+        assert_eq!(input.peeks, 0);
+        let ceiling = if indexed { 31_198 } else { 3_519 };
+        assert!(
+            input.bytes <= ceiling,
+            "indexed={indexed} read {} bytes",
+            input.bytes
+        );
     }
 }

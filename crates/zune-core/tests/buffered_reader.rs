@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use zune_core::bytestream::{ZByteIoError, ZByteReaderTrait, ZReader};
 
 #[test]
-fn peeking_and_skipping_preserve_the_resident_buffer() {
+fn resident_peeks_preserve_the_resident_buffer() {
     let source = b"abcdefghij";
     let mut input = BufReader::with_capacity(5, Cursor::new(source));
     let mut pair = [0; 2];
@@ -12,9 +12,8 @@ fn peeking_and_skipping_preserve_the_resident_buffer() {
     assert_eq!(&pair, b"ab");
     input.peek_exact_bytes(&mut pair).unwrap();
     assert_eq!(input.buffer(), b"abcde");
+    input.consume(1);
     let mut reader = ZReader::new(input);
-    assert_eq!(reader.skip(1).unwrap(), 1);
-    assert_eq!(reader.skip(0).unwrap(), 1);
     assert_eq!(reader.peek_at(2, 2).unwrap(), b"de");
     assert_eq!(reader.position().unwrap(), 1);
     assert_eq!(reader.consume().buffer(), b"bcde");
@@ -90,6 +89,62 @@ fn an_empty_buffer_is_not_necessarily_eof() {
     assert_eq!(&bytes, b"ab");
     assert_eq!(input.stream_position().unwrap(), 0);
     let mut reader = ZReader::new(input);
-    assert_eq!(reader.read_prefix::<4>(|buf| buf.len()).unwrap(), 3);
+    assert_eq!(
+        reader.consume_buffered(|_| panic!("empty buffer")).unwrap(),
+        None
+    );
+    assert_eq!(reader.read_fixed_bytes_or_error::<3>().unwrap(), *b"abc");
     assert!(reader.eof().unwrap());
+}
+
+struct Forward<T>(T);
+impl<T: Read> Read for Forward<T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl<T: BufRead> BufRead for Forward<T> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.0.consume(n);
+    }
+}
+impl<T: Seek> Seek for Forward<T> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+#[test]
+fn forwarding_seek_preserves_skip_and_peek_positions() {
+    let source = BufReader::with_capacity(3, Cursor::new(b"abcdefgh"));
+    let mut reader = ZReader::new(Forward(source));
+    assert_eq!(reader.skip(1).unwrap(), 1);
+    assert_eq!(reader.read_u8_err().unwrap(), b'b');
+    assert_eq!(reader.peek_at(1, 4).unwrap(), b"defg");
+    assert_eq!(reader.position().unwrap(), 2);
+    assert_eq!(reader.read_u8_err().unwrap(), b'c');
+}
+
+#[test]
+fn cold_skip_never_reads() {
+    struct SeekOnly(Cursor<&'static [u8]>);
+    impl Read for SeekOnly {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("skip issued a read")
+        }
+    }
+    impl Seek for SeekOnly {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    let mut reader = ZReader::new(BufReader::with_capacity(
+        3,
+        SeekOnly(Cursor::new(b"abcdefgh")),
+    ));
+    assert_eq!(reader.skip(5).unwrap(), 5);
+    assert_eq!(reader.position().unwrap(), 5);
 }

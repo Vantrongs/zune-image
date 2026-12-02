@@ -783,17 +783,29 @@ impl BitStream for BitStreamHuffman {
             }
 
             let mut word = 0;
-            let count = reader.read_prefix::<4>(|buf| {
-                let Ok(bytes) = buf.try_into() else { return 0 };
-                word = u32::from_be_bytes(bytes);
+            let buffered = reader.consume_buffered(|buf| {
+                let [a, b, c, d, ..] = buf else { return 0 };
+                word = u32::from_be_bytes([*a, *b, *c, *d]);
                 if has_byte(word, 0xff) {
                     0
                 } else {
                     4
                 }
             })?;
-            if count == 0 {
-                return self.refill_bytes(reader);
+            match buffered {
+                Some(0) => return self.refill_bytes(reader),
+                None => match reader.read_fixed_bytes_or_error::<4>() {
+                    Ok(bytes) => {
+                        word = u32::from_be_bytes(bytes);
+                        if has_byte(word, 0xff) {
+                            reader.rewind(4)?;
+                            return self.refill_bytes(reader);
+                        }
+                    }
+                    Err(e) if e.is_recoverable_eof() => return self.refill_bytes(reader),
+                    Err(e) => return Err(e.into()),
+                },
+                Some(_) => (),
             }
             self.bits_left += 32;
             self.buffer = (self.buffer << 32) | u64::from(word);

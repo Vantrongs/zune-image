@@ -274,29 +274,12 @@ impl<T: ZByteReaderTrait> ZReader<T> {
         Ok(&self.temp_buffer)
     }
 
-    /// Inspect up to `N` consecutive bytes and advance by the prefix length
-    /// returned by `select`. The available slice may be short at a buffer
-    /// boundary, or empty at EOF. The prefix must fit in the supplied slice.
+    /// Inspect and consume resident bytes as in [`ZByteReaderTrait::consume_buffered`].
     #[inline]
-    pub fn read_prefix<const N: usize>(
-        &mut self, mut select: impl FnMut(&[u8]) -> usize,
-    ) -> Result<usize, ZByteIoError> {
-        let mut choose = |buf: &[u8]| {
-            let available = buf.len().min(N);
-            let count = select(&buf[..available]);
-            assert!(count <= available);
-            count
-        };
-        if let Some(count) = self.inner.consume_buffered(&mut choose)? {
-            return Ok(count);
-        }
-        let mut buf = [0; N];
-        let available = self.inner.peek_bytes(&mut buf)?;
-        let count = choose(&buf[..available]);
-        if count != 0 {
-            self.inner.read_exact_bytes(&mut buf[..count])?;
-        }
-        Ok(count)
+    pub fn consume_buffered(
+        &mut self, select: impl FnOnce(&[u8]) -> usize,
+    ) -> Result<Option<usize>, ZByteIoError> {
+        self.inner.consume_buffered(select)
     }
 
     /// Read a fixed number of known bytes to a buffer and return the bytes or an error

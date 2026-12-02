@@ -16,12 +16,15 @@ use zune_core::{bytestream::ZByteReaderTrait, colorspace::ColorSpace};
 fn next_marker<T: ZByteReaderTrait>(
     decoder: &mut JpegDecoder<T>, resume: &mut usize,
 ) -> Result<Marker, DecodeErrors> {
+    const BLOCK: usize = 4096;
+    let mut scratch = [0; BLOCK];
     let mut prefix = false;
     let mut start = *resume;
     loop {
         decoder.check_cancelled()?;
         let mut marker_code = None;
-        let count = decoder.stream.read_prefix::<4096>(|buf| {
+        let mut scan = |buf: &[u8]| {
+            let buf = &buf[..buf.len().min(BLOCK)];
             for (i, &byte) in buf.iter().enumerate() {
                 if prefix && byte != 0xff && byte != 0 && !(0xd0..=0xd7).contains(&byte) {
                     marker_code = Some(byte);
@@ -30,7 +33,17 @@ fn next_marker<T: ZByteReaderTrait>(
                 prefix = byte == 0xff;
             }
             buf.len()
-        })?;
+        };
+        let count = if let Some(count) = decoder.stream.consume_buffered(&mut scan)? {
+            count
+        } else {
+            let read = decoder.stream.read_bytes(&mut scratch)?;
+            let used = scan(&scratch[..read]);
+            if used < read {
+                decoder.stream.rewind(read - used)?;
+            }
+            used
+        };
         if count == 0 {
             return Err(DecodeErrors::ExhaustedData);
         }

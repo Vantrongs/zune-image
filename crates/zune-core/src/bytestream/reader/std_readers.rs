@@ -93,25 +93,6 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
 
     #[inline]
     fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
-        if let ZSeekFrom::Current(offset) = from {
-            if offset == 0 {
-                return self.z_position();
-            }
-            if let Ok(count) = usize::try_from(offset) {
-                // A seek can succeed even on an unreadable range. Only consume
-                // when both the range and its resulting position are known.
-                if self.fill_buf().is_ok_and(|buf| count <= buf.len()) {
-                    if let Some(end) = self
-                        .stream_position()
-                        .ok()
-                        .and_then(|p| p.checked_add(offset as u64))
-                    {
-                        self.consume(count);
-                        return Ok(end);
-                    }
-                }
-            }
-        }
         self.seek(from.to_std_seek()).map_err(ZByteIoError::from)
     }
 

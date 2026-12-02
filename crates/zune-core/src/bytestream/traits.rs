@@ -60,8 +60,8 @@ pub trait ZByteReaderTrait {
     fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError>;
     /// If this reader exposes a buffer, inspect it and consume the prefix
     /// selected by the callback. Its length must fit in the supplied slice.
-    /// An empty slice indicates EOF. Readers without a buffer return `None`
-    /// without calling `select` or advancing.
+    /// If no buffered bytes are available, return `None` without calling
+    /// `select` or advancing. Use a read to distinguish unbuffered input from EOF.
     #[inline]
     fn consume_buffered(
         &mut self, _select: impl FnOnce(&[u8]) -> usize,

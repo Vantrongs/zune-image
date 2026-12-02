@@ -39,6 +39,9 @@ impl<T: AsRef<[u8]>> ZByteReaderTrait for ZCursor<T> {
         &mut self, select: impl FnOnce(&[u8]) -> usize,
     ) -> Result<Option<usize>, ZByteIoError> {
         let buf = self.split().1;
+        if buf.is_empty() {
+            return Ok(None);
+        }
         let count = select(buf);
         assert!(count <= buf.len());
         self.skip(count);
