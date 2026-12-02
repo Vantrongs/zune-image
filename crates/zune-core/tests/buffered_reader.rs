@@ -1,0 +1,95 @@
+#![cfg(feature = "std")]
+
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use zune_core::bytestream::{ZByteIoError, ZByteReaderTrait, ZReader};
+
+#[test]
+fn peeking_and_skipping_preserve_the_resident_buffer() {
+    let source = b"abcdefghij";
+    let mut input = BufReader::with_capacity(5, Cursor::new(source));
+    let mut pair = [0; 2];
+    assert_eq!(input.peek_bytes(&mut pair).unwrap(), 2);
+    assert_eq!(&pair, b"ab");
+    input.peek_exact_bytes(&mut pair).unwrap();
+    assert_eq!(input.buffer(), b"abcde");
+    let mut reader = ZReader::new(input);
+    assert_eq!(reader.skip(1).unwrap(), 1);
+    assert_eq!(reader.skip(0).unwrap(), 1);
+    assert_eq!(reader.peek_at(2, 2).unwrap(), b"de");
+    assert_eq!(reader.position().unwrap(), 1);
+    assert_eq!(reader.consume().buffer(), b"bcde");
+}
+
+#[test]
+fn peeks_across_buffers_restore_the_logical_position() {
+    let mut reader = ZReader::new(BufReader::with_capacity(3, Cursor::new(b"abcdefghij")));
+    assert_eq!(reader.skip(1).unwrap(), 1);
+    assert_eq!(reader.peek_at(2, 5).unwrap(), b"defgh");
+    assert_eq!(reader.position().unwrap(), 1);
+    assert!(matches!(
+        reader.peek_at(2, 8),
+        Err(ZByteIoError::NotEnoughBytes(7, 8))
+    ));
+    assert_eq!(reader.position().unwrap(), 1);
+    assert!(reader.peek_at(3, usize::MAX).is_err());
+    assert_eq!(reader.position().unwrap(), 1);
+    assert_eq!(reader.skip(12).unwrap(), 13);
+    assert_eq!(reader.rewind(4).unwrap(), 9);
+    assert_eq!(reader.read_u8_err().unwrap(), b'j');
+    assert!(reader.rewind(11).is_err());
+}
+
+// One byte of this stream is readable before the underlying device fails.
+struct Faulty(Cursor<&'static [u8]>);
+
+impl Read for Faulty {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.position() == 1 {
+            return Err(std::io::Error::other("read failure"));
+        }
+        let count = buf.len().min(1);
+        self.0.read(&mut buf[..count])
+    }
+}
+impl Seek for Faulty {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+#[test]
+fn partial_io_errors_roll_back_and_unreadable_ranges_can_be_skipped() {
+    let mut input = BufReader::with_capacity(1, Faulty(Cursor::new(b"abcd")));
+    for peek in [false, true] {
+        let mut bytes = [0; 2];
+        let result = if peek {
+            input.peek_exact_bytes(&mut bytes)
+        } else {
+            input.read_exact_bytes(&mut bytes)
+        };
+        assert!(
+            matches!(result, Err(ZByteIoError::StdIoError(e)) if e.kind() == std::io::ErrorKind::Other)
+        );
+        assert_eq!(input.stream_position().unwrap(), 0);
+    }
+    input.fill_buf().unwrap();
+    input.consume(1);
+    let mut reader = ZReader::new(input);
+    assert_eq!(reader.peek_at(1, 1).unwrap(), b"c");
+    assert_eq!(reader.position().unwrap(), 1);
+    assert_eq!(reader.skip(1).unwrap(), 2);
+    assert_eq!(reader.read_u8_err().unwrap(), b'c');
+}
+
+#[test]
+fn an_empty_buffer_is_not_necessarily_eof() {
+    let mut input = BufReader::with_capacity(0, Cursor::new(b"abc"));
+    assert!(!input.is_eof().unwrap());
+    let mut bytes = [0; 2];
+    assert_eq!(input.peek_bytes(&mut bytes).unwrap(), 2);
+    assert_eq!(&bytes, b"ab");
+    assert_eq!(input.stream_position().unwrap(), 0);
+    let mut reader = ZReader::new(input);
+    assert_eq!(reader.read_prefix::<4>(|buf| buf.len()).unwrap(), 3);
+    assert!(reader.eof().unwrap());
+}

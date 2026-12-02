@@ -20,20 +20,16 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
         while bytes_read < buf.len() {
             match self.read(&mut buf[bytes_read..]) {
                 Ok(0) => {
-                    // if a read returns zero bytes read, it means it encountered an EOF so we seek
-                    // back to where we started because some paths may aggressively read forward and
-                    // ZCursor maintains the position.
-
-                    // NB: (cae) [tag=perf] This adds a branch on every read, and will slow down every function
-                    // resting on it. Sorry
-                    self.seek(SeekFrom::Current(-(bytes_read as i64)))
-                        .map_err(ZByteIoError::from)?;
+                    rewind_read(self, bytes_read)?;
                     return Err(ZByteIoError::NotEnoughBytes(bytes_read, buf.len()));
                 }
                 Ok(bytes) => {
                     bytes_read += bytes;
                 }
-                Err(e) => return Err(ZByteIoError::from(e))
+                Err(e) => {
+                    rewind_read(self, bytes_read)?;
+                    return Err(e.into());
+                }
             }
         }
 
@@ -56,36 +52,72 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
 
     #[inline(always)]
     fn peek_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
-        // first read bytes to the buffer
-        let bytes_read = self.read_bytes(buf)?;
-        let converted = -i64::try_from(bytes_read).map_err(ZByteIoError::from)?;
-        self.seek(std::io::SeekFrom::Current(converted))
-            .map_err(ZByteIoError::from)?;
-
-        Ok(bytes_read)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let available = self.fill_buf()?;
+        if available.is_empty() {
+            return peek_unbuffered(self, buf);
+        }
+        let count = buf.len().min(available.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        Ok(count)
     }
 
-    #[inline(always)]
+    #[inline]
     fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError> {
-        // first read bytes to the buffer
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(bytes) = self.fill_buf()?.get(..buf.len()) {
+            buf.copy_from_slice(bytes);
+            return Ok(());
+        }
         self.read_exact_bytes(buf)?;
-        let converted = -i64::try_from(buf.len()).map_err(ZByteIoError::from)?;
-        self.seek(std::io::SeekFrom::Current(converted))
-            .map_err(ZByteIoError::from)?;
-
-        Ok(())
+        rewind_read(self, buf.len())
     }
 
-    #[inline(always)]
+    #[inline]
+    fn consume_buffered(
+        &mut self, select: impl FnOnce(&[u8]) -> usize,
+    ) -> Result<Option<usize>, ZByteIoError> {
+        let buf = self.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let count = select(buf);
+        assert!(count <= buf.len());
+        self.consume(count);
+        Ok(Some(count))
+    }
+
+    #[inline]
     fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
+        if let ZSeekFrom::Current(offset) = from {
+            if offset == 0 {
+                return self.z_position();
+            }
+            if let Ok(count) = usize::try_from(offset) {
+                // A seek can succeed even on an unreadable range. Only consume
+                // when both the range and its resulting position are known.
+                if self.fill_buf().is_ok_and(|buf| count <= buf.len()) {
+                    if let Some(end) = self
+                        .stream_position()
+                        .ok()
+                        .and_then(|p| p.checked_add(offset as u64))
+                    {
+                        self.consume(count);
+                        return Ok(end);
+                    }
+                }
+            }
+        }
         self.seek(from.to_std_seek()).map_err(ZByteIoError::from)
     }
 
     #[inline(always)]
     fn is_eof(&mut self) -> Result<bool, ZByteIoError> {
-        self.fill_buf()
-            .map(|b| b.is_empty())
-            .map_err(ZByteIoError::from)
+        Ok(self.fill_buf()?.is_empty() && peek_unbuffered(self, &mut [0])? == 0)
     }
 
     #[inline(always)]
@@ -97,6 +129,22 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
     fn read_remaining(&mut self, sink: &mut Vec<u8>) -> Result<usize, ZByteIoError> {
         self.read_to_end(sink).map_err(ZByteIoError::from)
     }
+}
+
+// A zero-capacity BufReader has an empty fill_buf even when Read still has data.
+fn peek_unbuffered(
+    reader: &mut (impl io::Read + io::Seek), buf: &mut [u8],
+) -> Result<usize, ZByteIoError> {
+    let count = reader.read(buf)?;
+    rewind_read(reader, count)?;
+    Ok(count)
+}
+
+fn rewind_read(reader: &mut impl io::Seek, count: usize) -> Result<(), ZByteIoError> {
+    if count != 0 {
+        reader.seek(SeekFrom::Current(-i64::try_from(count)?))?;
+    }
+    Ok(())
 }
 
 impl<T: AsRef<[u8]>> std::io::Read for ZCursor<T> {

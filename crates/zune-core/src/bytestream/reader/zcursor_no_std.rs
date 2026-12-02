@@ -34,6 +34,17 @@ impl<T: AsRef<[u8]>> ZByteReaderTrait for ZCursor<T> {
         self.peek_exact_bytes_impl(buf)
     }
 
+    #[inline]
+    fn consume_buffered(
+        &mut self, select: impl FnOnce(&[u8]) -> usize,
+    ) -> Result<Option<usize>, ZByteIoError> {
+        let buf = self.split().1;
+        let count = select(buf);
+        assert!(count <= buf.len());
+        self.skip(count);
+        Ok(Some(count))
+    }
+
     #[inline(always)]
     fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
         self.z_seek_impl(from)

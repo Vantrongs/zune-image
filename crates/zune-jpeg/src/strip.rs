@@ -16,28 +16,32 @@ use zune_core::{bytestream::ZByteReaderTrait, colorspace::ColorSpace};
 fn next_marker<T: ZByteReaderTrait>(
     decoder: &mut JpegDecoder<T>, resume: &mut usize,
 ) -> Result<Marker, DecodeErrors> {
-    let mut buffer = [0; 4096];
     let mut prefix = false;
     let mut start = *resume;
     loop {
         decoder.check_cancelled()?;
-        let count = decoder.stream.read_bytes(&mut buffer)?;
+        let mut marker_code = None;
+        let count = decoder.stream.read_prefix::<4096>(|buf| {
+            for (i, &byte) in buf.iter().enumerate() {
+                if prefix && byte != 0xff && byte != 0 && !(0xd0..=0xd7).contains(&byte) {
+                    marker_code = Some(byte);
+                    return i + 1;
+                }
+                prefix = byte == 0xff;
+            }
+            buf.len()
+        })?;
         if count == 0 {
             return Err(DecodeErrors::ExhaustedData);
         }
-        let end = start
+        start = start
             .checked_add(count)
             .ok_or(DecodeErrors::FormatStatic("Scan offset exceeds usize"))?;
-        for (i, &byte) in buffer[..count].iter().enumerate() {
-            if prefix && byte != 0xff && byte != 0 && !(0xd0..=0xd7).contains(&byte) {
-                decoder.stream.rewind(count - i - 1)?;
-                *resume = start + i - 1;
-                return Marker::from_u8(byte)
-                    .ok_or(DecodeErrors::FormatStatic("Unknown inter-scan marker"));
-            }
-            prefix = byte == 0xff;
+        if let Some(code) = marker_code {
+            *resume = start - 2;
+            return Marker::from_u8(code)
+                .ok_or(DecodeErrors::FormatStatic("Unknown inter-scan marker"));
         }
-        start = end;
         *resume = start - usize::from(prefix);
     }
 }

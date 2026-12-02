@@ -58,6 +58,19 @@ pub trait ZByteReaderTrait {
     ///
     fn peek_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError>;
     fn peek_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), ZByteIoError>;
+    /// If this reader exposes a buffer, inspect it and consume the prefix
+    /// selected by the callback. Its length must fit in the supplied slice.
+    /// An empty slice indicates EOF. Readers without a buffer return `None`
+    /// without calling `select` or advancing.
+    #[inline]
+    fn consume_buffered(
+        &mut self, _select: impl FnOnce(&[u8]) -> usize,
+    ) -> Result<Option<usize>, ZByteIoError>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
     /// Seek into a new position from the buffer
     ///
     /// This is similar to the [seek](std::io::Seek::seek) function in the [Seek](std::io::Seek) trait

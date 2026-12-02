@@ -321,6 +321,58 @@ pub(crate) struct BitStreamHuffman {
 }
 
 impl BitStreamHuffman {
+    fn refill_bytes<T: ZByteReaderTrait>(
+        &mut self, reader: &mut ZReader<T>,
+    ) -> Result<bool, DecodeErrors> {
+        let mut plain_word = true;
+        for i in 0..4 {
+            let past_end = reader.eof()?;
+            let byte = reader.read_u8();
+            plain_word &= !past_end && byte != 0xff;
+            // Four real, unstuffed bytes form a complete fast-path word even if
+            // split across buffers. Ending exactly there is not an overread.
+            if i != 3 || !plain_word {
+                self.overread_by += usize::from(reader.eof()?);
+            }
+            self.zeros_past_end += 8 * usize::from(past_end);
+
+            if byte == 0xff {
+                let code = loop {
+                    // A missing stuffing byte cannot establish whether the FF is
+                    // data or a marker. Retrying must not publish that MCU.
+                    self.stuffed_past_end |= reader.eof()?;
+                    let next = reader.read_u8();
+                    if next != 0xff {
+                        break next;
+                    }
+                };
+                if code != 0 {
+                    self.marker = Marker::from_u8(code);
+                    self.marker_bits = Some(self.bits_left);
+                    if self.bits_left != 0 {
+                        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                    }
+                    if matches!(self.marker, Some(Marker::UNKNOWN(_))) {
+                        return Err(DecodeErrors::Format(
+                            "Unknown marker in bit stream".to_string(),
+                        ));
+                    }
+                    if code == 0xd9 {
+                        self.buffer <<= 8;
+                        self.bits_left += 8;
+                        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+                    }
+                    return Ok(false);
+                }
+                self.overread_by += usize::from(reader.eof()?);
+            }
+            self.buffer = (self.buffer << 8) | u64::from(byte);
+            self.bits_left += 8;
+        }
+        self.aligned_buffer = self.buffer << (64 - self.bits_left);
+        Ok(true)
+    }
+
     /// The zig-zag position of an AC coefficient whose run ended at `pos`. A run past the
     /// last coefficient of the block (63) is malformed: strict mode rejects it, lenient mode
     /// puts the coefficient on that last position, as libjpeg-turbo does, instead of
@@ -705,82 +757,6 @@ impl BitStream for BitStreamHuffman {
     where
         T: ZByteReaderTrait
     {
-        /// Macro version of a single byte refill.
-        /// Arguments
-        /// buffer-> our io buffer, because rust macros cannot get values from
-        /// the surrounding environment bits_left-> number of bits left
-        /// to full refill
-        macro_rules! refill {
-            ($buffer:expr,$byte:expr,$bits_left:expr) => {
-                // read a byte from the stream; one read once the data has ended is a zero
-                // the data never held
-                let past_end = reader.eof()?;
-                $byte = u64::from(reader.read_u8());
-                self.overread_by += usize::from(reader.eof()?);
-                self.zeros_past_end += 8 * usize::from(past_end);
-                // append to the buffer
-                // JPEG is a MSB type buffer so that means we append this
-                // to the lower end (0..8) of the buffer and push the rest bits above..
-                $buffer = ($buffer << 8) | $byte;
-                // Increment bits left
-                $bits_left += 8;
-                // Check for special case  of OxFF, to see if it's a stream or a marker
-                if $byte == 0xff {
-                    // read next byte; when the data has ended this read is a zero the data
-                    // never held, and resolving the stuffing against it consumed it: whether
-                    // the 0xFF was data or the first half of a marker is what the missing
-                    // byte would have said, and a row that reached it is not publishable
-                    let stuffed_past_end = reader.eof()?;
-                    let mut next_byte = u64::from(reader.read_u8());
-                    self.stuffed_past_end |= stuffed_past_end;
-                    // Byte snuffing, if we encounter byte snuff, we skip the byte
-                    if next_byte != 0x00 {
-                        // skip that byte we read
-                        while next_byte == 0xFF {
-                            let more_past_end = reader.eof()?;
-                            next_byte = u64::from(reader.read_u8());
-                            self.stuffed_past_end |= more_past_end;
-                        }
-                    }
-                    // read_u8 gives 0 once the input runs out. That 0 is not a stuffed
-                    // byte: the 0xFF bytes may be fill bytes before a marker that has
-                    // not arrived yet. Count it as an over-read so the scan stops (or,
-                    // in incremental mode, retries) instead of decoding a 0xFF data byte.
-                    if next_byte == 0x00 {
-                        self.overread_by += usize::from(reader.eof()?);
-                    }
-                    if next_byte != 0x00 {
-                        {
-                            // Undo the byte append and return
-                            $buffer >>= 8;
-                            $bits_left -= 8;
-
-                            if $bits_left != 0 {
-                                self.aligned_buffer = $buffer << (64 - $bits_left);
-                            }
-
-                            let marker = Marker::from_u8(next_byte as u8);
-                            self.marker = marker;
-                            self.marker_bits = Some(self.bits_left);
-
-                            if let Some(Marker::UNKNOWN(_)) = marker{
-                                return Err(DecodeErrors::Format("Unknown marker in bit stream".to_string()));
-                            }
-                            if next_byte == 0xD9 {
-                                // special handling for eoi, fill some bytes,even if its zero,
-                                // removes some panics
-                                self.buffer <<= 8;
-                                self.bits_left += 8;
-                                self.aligned_buffer = self.buffer << (64 - self.bits_left);
-                            }
-
-                            return Ok(false);
-                        }
-                    }
-                }
-            };
-        }
-
         // 32 bits is enough for a decode(16 bits) and receive_extend(max 16 bits)
         if self.bits_left < 32 {
             if self.marker.is_some() || self.seen_eoi {
@@ -806,39 +782,21 @@ impl BitStream for BitStreamHuffman {
                 return Ok(true);
             }
 
-            // we optimize for the case where we don't have 255 in the stream and have 4 bytes left
-            // as it is the common case
-            //
-            // so we always read 4 bytes, if read_fixed_bytes errors out, the cursor is
-            // guaranteed not to advance in case of failure (is this true), so
-            // we revert the read later on (if we have 255), if this fails, we use the normal
-            // byte at a time read
-
-            if let Ok(bytes) = reader.read_fixed_bytes_or_error::<4>() {
-                // we have 4 bytes to spare, read the 4 bytes into a temporary buffer
-                // create buffer
-                let msb_buf = u32::from_be_bytes(bytes);
-                // check if we have 0xff
-                if !has_byte(msb_buf, 255) {
-                    self.bits_left += 32;
-                    self.buffer <<= 32;
-                    self.buffer |= u64::from(msb_buf);
-                    self.aligned_buffer = self.buffer << (64 - self.bits_left);
-                    return Ok(true);
+            let mut word = 0;
+            let count = reader.read_prefix::<4>(|buf| {
+                let Ok(bytes) = buf.try_into() else { return 0 };
+                word = u32::from_be_bytes(bytes);
+                if has_byte(word, 0xff) {
+                    0
+                } else {
+                    4
                 }
-
-                reader.rewind(4)?;
+            })?;
+            if count == 0 {
+                return self.refill_bytes(reader);
             }
-            // This serves two reasons,
-            // 1: Make clippy shut up
-            // 2: Favour register reuse
-            let mut byte;
-            // 4 refills, if all succeed the stream should contain enough bits to decode a
-            // value
-            refill!(self.buffer, byte, self.bits_left);
-            refill!(self.buffer, byte, self.bits_left);
-            refill!(self.buffer, byte, self.bits_left);
-            refill!(self.buffer, byte, self.bits_left);
+            self.bits_left += 32;
+            self.buffer = (self.buffer << 32) | u64::from(word);
             // Construct an MSB buffer whose top bits are the bitstream we are currently holding.
             self.aligned_buffer = self.buffer << (64 - self.bits_left);
         }
@@ -1268,6 +1226,19 @@ mod marker_padding_tests {
     use zune_core::bytestream::{ZCursor, ZReader};
 
     use super::{BitStream, BitStreamHuffman};
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn four_plain_bytes_ending_at_eof_are_a_complete_word_across_buffers() {
+        let input = std::io::BufReader::with_capacity(3, std::io::Cursor::new([1, 2, 3, 4]));
+        let mut reader = ZReader::new(input);
+        let mut stream = BitStreamHuffman::new_progressive(0, 0, 0);
+        assert!(stream.refill(&mut reader).unwrap());
+        assert_eq!(stream.buffer, 0x0102_0304);
+        assert_eq!(stream.bits_left, 32);
+        assert_eq!(stream.overread_by(), 0);
+        assert!(reader.eof().unwrap());
+    }
 
     #[test]
     fn marker_prefetch_and_consumption_survive_checkpoint_restore() {

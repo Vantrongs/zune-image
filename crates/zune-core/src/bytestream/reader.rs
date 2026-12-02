@@ -177,12 +177,7 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     ///  - `Error` If something went wrong
     #[inline(always)]
     pub fn skip(&mut self, num: usize) -> Result<u64, ZByteIoError> {
-        //check for zero
-        if num != 0 {
-            self.inner.z_seek(ZSeekFrom::Current(num as i64))
-        } else {
-            Ok(0)
-        }
+        self.inner.z_seek(ZSeekFrom::Current(i64::try_from(num)?))
     }
     /// Move back from current position to a previous
     /// position
@@ -198,7 +193,8 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     ///  - `Error` If something went wrong
     #[inline(always)]
     pub fn rewind(&mut self, num: usize) -> Result<u64, ZByteIoError> {
-        self.inner.z_seek(ZSeekFrom::Current(-(num as i64)))
+        self.inner
+            .z_seek(ZSeekFrom::Current(i64::try_from(-(num as i128))?))
     }
     /// Move around a stream of bytes
     ///
@@ -251,35 +247,58 @@ impl<T: ZByteReaderTrait> ZReader<T> {
     /// at a later point.
     #[inline]
     pub fn peek_at(&mut self, position: usize, num_bytes: usize) -> Result<&[u8], ZByteIoError> {
-        // short circuit for zero
-        // important since implementations like File will
-        // cause a syscall on skip
-        if position != 0 {
-            // skip position bytes from start
-            self.skip(position)?;
-        }
         if num_bytes > 20 * 1024 * 1024 {
-            self.rewind(num_bytes)?;
-            // resize of 20 MBs, skipping too much, so panic
             return Err(ZByteIoError::Generic("Too many bytes skipped"));
         }
-        // resize buffer
         self.temp_buffer.resize(num_bytes, 0);
-        // read bytes
-        match self.inner.peek_exact_bytes(&mut self.temp_buffer[..]) {
-            Ok(_) => {
-                // rewind back to where we were
-                if position != 0 {
-                    self.rewind(position)?;
+        if position == 0 {
+            self.inner.peek_exact_bytes(&mut self.temp_buffer)?;
+        } else {
+            let offset = i64::try_from(position)?;
+            let mut copied = false;
+            let resident = self.inner.consume_buffered(|buf| {
+                if let Some(bytes) = buf.get(position..).and_then(|b| b.get(..num_bytes)) {
+                    self.temp_buffer.copy_from_slice(bytes);
+                    copied = true;
                 }
-                Ok(&self.temp_buffer)
-            }
-            Err(e) => {
-                self.rewind(position)?;
-                Err(e)
+                0
+            });
+            // An unreadable current range can still be skipped to peek at the target.
+            if resident.is_err() || !copied {
+                self.inner.z_seek(ZSeekFrom::Current(offset))?;
+                let result = self.inner.peek_exact_bytes(&mut self.temp_buffer);
+                self.inner.z_seek(ZSeekFrom::Current(-offset))?;
+                result?;
             }
         }
+        Ok(&self.temp_buffer)
     }
+
+    /// Inspect up to `N` consecutive bytes and advance by the prefix length
+    /// returned by `select`. The available slice may be short at a buffer
+    /// boundary, or empty at EOF. The prefix must fit in the supplied slice.
+    #[inline]
+    pub fn read_prefix<const N: usize>(
+        &mut self, mut select: impl FnMut(&[u8]) -> usize,
+    ) -> Result<usize, ZByteIoError> {
+        let mut choose = |buf: &[u8]| {
+            let available = buf.len().min(N);
+            let count = select(&buf[..available]);
+            assert!(count <= available);
+            count
+        };
+        if let Some(count) = self.inner.consume_buffered(&mut choose)? {
+            return Ok(count);
+        }
+        let mut buf = [0; N];
+        let available = self.inner.peek_bytes(&mut buf)?;
+        let count = choose(&buf[..available]);
+        if count != 0 {
+            self.inner.read_exact_bytes(&mut buf[..count])?;
+        }
+        Ok(count)
+    }
+
     /// Read a fixed number of known bytes to a buffer and return the bytes or an error
     /// if it occurred.
     ///

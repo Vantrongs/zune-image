@@ -4025,7 +4025,11 @@ where
                 }
             } else {
                 self.restore_scan_header_state(&outer_header_snapshot);
-                self.stream.set_position(scan_start_position)?;
+                // On the first decode the headers leave us at the SOS. Seeking
+                // there again would discard the buffered start of the scan.
+                if self.stream_position().ok() != Some(scan_start_position) {
+                    self.stream.set_position(scan_start_position)?;
+                }
                 self.pixels_decoded = 0;
                 if self.is_progressive {
                     self.progressive_completed_scans = 0;
