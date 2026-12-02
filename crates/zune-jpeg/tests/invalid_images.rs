@@ -734,6 +734,39 @@ fn test_panic_on_slice() {
 
 
 #[test]
+fn progressive_eob_run_ends_at_scan_and_restart_boundaries() {
+    let check = |data: &[u8], valid| {
+        assert_strict_completion(data, valid);
+        let options = DecoderOptions::default().set_strict_mode(true);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+        let mut rows = decoder.scanline_output_complete();
+        rows.start().unwrap();
+        assert_eq!(rows.finish().is_ok(), valid);
+    };
+    let source = include_bytes!("images/progressive-ac-control.jpg");
+    for restart in [true, false] {
+        let mut valid = source.to_vec();
+        if !restart {
+            // Keep the first two blocks of each scan and disable restarts.
+            for range in scan_data(&valid).into_iter().rev() {
+                valid.drain(range.start + 1..range.end);
+            }
+            let sof = valid.windows(2).position(|m| m == [0xff, 0xc2]).unwrap();
+            valid[sof + 8] = 16;
+            let dri = valid.windows(2).position(|m| m == [0xff, 0xdd]).unwrap();
+            valid[dri + 5] = 0;
+        }
+        check(&valid, true);
+        for ac_scan in &scan_data(&valid)[1..] {
+            let mut overrun = valid.clone();
+            // The AC code 0 followed by one extra bit gives a run of two or three blocks.
+            overrun[ac_scan.start] |= 0x40;
+            check(&overrun, false);
+        }
+    }
+}
+
+#[test]
 fn strict_progressive_restart_before_remaining_mcus() {
     // Constant grayscale controls encoded with cjpeg. The AC scans have four
     // MCUs, restarting every two. The DC scans have five, restarting every four.

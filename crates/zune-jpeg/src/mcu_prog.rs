@@ -1193,6 +1193,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self, stream: &mut B, completed: usize, more_mcus: bool,
     ) -> Result<(), DecodeErrors> {
         self.todo -= 1;
+        if (!more_mcus || self.todo == 0) && self.options.strict_mode() && *stream.eob_run() != 0 {
+            return Err(DecodeErrors::FormatStatic("Progressive EOB run exceeds its interval"));
+        }
         if self.todo == 0 {
             let handled_restart = self.consume_due_restart(stream, completed)?;
             if more_mcus && self.options.strict_mode() && !handled_restart {
