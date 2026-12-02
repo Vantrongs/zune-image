@@ -806,3 +806,42 @@ fn strict_arithmetic_ac_overrun_at_eof() {
         }
     }
 }
+
+#[test]
+fn first_progressive_scan_must_end_at_its_marker() {
+    let source = progression(1, &[(&[1], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]);
+    let at = scan_data(&source)[0].end;
+    let mut extra = source.clone();
+    extra.insert(at, 0x71);
+    for (bytes, valid) in [(&source, true), (&extra, false)] {
+        let options = DecoderOptions::default().set_strict_mode(true);
+        let mut frame = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        assert_eq!(frame.decode().is_ok(), valid);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        let mut rows = decoder.scanline_output_complete();
+        rows.start().unwrap();
+        assert_eq!(rows.finish().is_ok(), valid);
+    }
+}
+
+#[test]
+fn eoi_offset_of_first_image() {
+    for frame in [
+        one_mcu(&[(1, 1)], &[&[1]]),
+        progression(1, &[(&[1], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]),
+    ] {
+        let bytes = frame.repeat(2);
+        let options = DecoderOptions::default().set_strict_mode(true);
+        for scanlines in [false, true] {
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&bytes), options);
+            if scanlines {
+                let mut rows = decoder.scanline_output_complete();
+                rows.start().unwrap();
+                assert_eq!(rows.finish().unwrap(), zune_jpeg::ScanlineStatus::Complete);
+            } else {
+                decoder.decode().unwrap();
+            }
+            assert_eq!(decoder.eoi_offset(), Some(frame.len()));
+        }
+    }
+}

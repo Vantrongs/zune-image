@@ -392,6 +392,7 @@ pub struct JpegDecoder<T> {
     pub(crate) poll_interval:    usize,
     // byte-stream
     pub(crate) stream:           ZReader<T>,
+    pub(crate) eoi_offset: Option<usize>,
     // Indicate whether headers have been decoded
     pub(crate) headers_decoded:  bool,
     pub(crate) seen_sof:         bool,
@@ -1998,15 +1999,20 @@ impl<T> JpegDecoder<T>
 where
     T: ZByteReaderTrait
 {
-    // Mark the current stream position as a safe resume point at a marker
-    // boundary; on a future retry decode_headers_internal will seek here
-    // instead of restarting from SOI.
+    /// Byte offset immediately following the decoded EOI marker.
+    pub const fn eoi_offset(&self) -> Option<usize> {
+        self.eoi_offset
+    }
+
     pub(crate) fn stream_position(&mut self) -> Result<usize, DecodeErrors> {
         let position = self.stream.position()?;
         usize::try_from(position)
             .map_err(|_| DecodeErrors::FormatStatic("Stream position does not fit in usize"))
     }
 
+    // Mark the current stream position as a safe resume point at a marker
+    // boundary; on a future retry decode_headers_internal will seek here
+    // instead of restarting from SOI.
     fn checkpoint_headers(&mut self) -> Result<(), DecodeErrors> {
         let resume_position = self.stream_position()?;
         self.header_resume_position = resume_position;
@@ -2429,6 +2435,7 @@ where
             cancel:                      None,
             poll_interval:               CANCEL_POLL_INTERVAL_MCUS,
             stream:                      ZReader::new(buffer),
+            eoi_offset: None,
             headers_decoded:             false,
             seen_sof:                    false,
             icc_data:                    vec![],

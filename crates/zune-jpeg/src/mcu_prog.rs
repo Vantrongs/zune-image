@@ -347,7 +347,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             )));
         }
 
-        let mut marker = match get_marker(&mut self.stream, &mut stream) {
+        let mut marker = match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
             Ok(marker) => marker,
             Err(e) => {
                 return self.handle_progressive_inter_scan_error(
@@ -400,7 +400,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         )));
                     }
 
-                    match get_marker(&mut self.stream, &mut stream) {
+                    match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
                         Ok(marker_n) => {
                             marker = marker_n;
                             stream.reset();
@@ -418,6 +418,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                     }
                 }
+                Marker::RST(_) if self.options.strict_mode() => {
+                    return Err(DecodeErrors::FormatStatic("Unexpected restart after scan"));
+                }
                 Marker::RST(_n) => {
                     self.handle_rst(&mut stream)?;
                 }
@@ -434,7 +437,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
             }
 
-            match get_marker(&mut self.stream, &mut stream) {
+            match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
                 Ok(marker_n) => {
                     marker = marker_n;
                 }
@@ -450,6 +453,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        if marker == Marker::EOI {
+            self.eoi_offset = Some(self.stream_position()?);
+        }
         if marker == Marker::EOI && self.options.strict_mode()
             && self.components.iter().any(|component| !component.progressive_dc_seen)
         {
@@ -943,7 +949,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         rows,
                     )?;
 
-                    self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
+                    self.finish_progressive_mcu(stream, i * mcu_width + j + 1, i + 1 < mcu_height || j + 1 < mcu_width)?;
                 }
             }
             self.checkpoint_progressive_dc_first_row::<B>(stream, i + 1)?;
@@ -974,7 +980,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
                 if let Some(dc_pred) = dc_pred_id {
                     stream.decode_prog_dc_refine(&mut self.stream, dc_pred)?;
-                    self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
+                    self.finish_progressive_mcu(stream, i * mcu_width + j + 1, i + 1 < mcu_height || j + 1 < mcu_width)?;
                 }
             }
         }
@@ -1020,7 +1026,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                 }
 
-                self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
+                self.finish_progressive_mcu(stream, i * mcu_width + j + 1, i + 1 < mcu_height || j + 1 < mcu_width)?;
             }
         }
         Ok(())
@@ -1055,7 +1061,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let ac_table = B::get_ac_table(rows.tables(&mut self.entropy_tables), ac_pos)?;
                 stream.decode_mcu_ac_refine(&mut self.stream, ac_table, data)?;
 
-                self.finish_progressive_mcu(stream, i + 1 < mcu_height || j + 1 < mcu_width)?;
+                self.finish_progressive_mcu(stream, i * mcu_width + j + 1, i + 1 < mcu_height || j + 1 < mcu_width)?;
             }
         }
         Ok(())
@@ -1107,7 +1113,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                     }
                 }
-                self.finish_progressive_mcu(stream, i + 1 < self.mcu_y || j + 1 < self.mcu_x)?;
+                self.finish_progressive_mcu(stream, i * self.mcu_x + j + 1, i + 1 < self.mcu_y || j + 1 < self.mcu_x)?;
             }
             self.checkpoint_progressive_dc_first_row::<B>(stream, i + 1)?;
         }
@@ -1177,18 +1183,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // refine scans do read-modify-write on `buffer` and
                 // mid-scan resume would re-apply partial deltas. On
                 // EOF the decoder falls back to scan-start replay.
-                self.finish_progressive_mcu(stream, i + 1 < self.mcu_y || j + 1 < self.mcu_x)?;
+                self.finish_progressive_mcu(stream, i * self.mcu_x + j + 1, i + 1 < self.mcu_y || j + 1 < self.mcu_x)?;
             }
         }
         Ok(())
     }
 
     pub(crate) fn finish_progressive_mcu<B: BitStream>(
-        &mut self, stream: &mut B, more_mcus: bool,
+        &mut self, stream: &mut B, completed: usize, more_mcus: bool,
     ) -> Result<(), DecodeErrors> {
         self.todo -= 1;
         if self.todo == 0 {
-            let handled_restart = self.consume_due_restart(stream)?;
+            let handled_restart = self.consume_due_restart(stream, completed)?;
             if more_mcus && self.options.strict_mode() && !handled_restart {
                 return Err(DecodeErrors::FormatStatic("Missing progressive restart marker"));
             }
@@ -1198,9 +1204,22 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
     /// Returns whether this MCU ended at a restart marker.
     pub(crate) fn consume_due_restart<B: BitStream>(
-        &mut self, stream: &mut B,
+        &mut self, stream: &mut B, completed: usize,
     ) -> Result<bool, DecodeErrors> {
         debug_assert_eq!(self.todo, 0);
+        if self.options.strict_mode() {
+            let marker = get_marker(&mut self.stream, stream, true)?;
+            if let Marker::RST(n) = marker {
+                let expected = ((completed / self.restart_interval - 1) % 8) as u8;
+                if n != expected {
+                    return Err(DecodeErrors::FormatStatic("Unexpected restart marker number"));
+                }
+            }
+            *stream.marker() = Some(marker);
+            let restarted = matches!(marker, Marker::RST(_));
+            self.handle_rst(stream)?;
+            return Ok(restarted);
+        }
         stream.refill(&mut self.stream)?;
 
         if self.restart_interval != 0
@@ -1212,7 +1231,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // https://github.com/etemesi254/zune-image/issues/261
             let _start = self.stream.position()?;
             // skip bytes until we find marker
-            let marker = get_marker(&mut self.stream, stream);
+            let marker = get_marker(&mut self.stream, stream, self.options.strict_mode());
 
             // In some images, the RST marker on the last section may not be available
             // as it is maybe stopped by an EOI marker, see in the case of https://github.com/etemesi254/zune-image/issues/292
@@ -1549,11 +1568,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 ///
 /// This reads until it gets a marker or end of file is encountered
 pub fn get_marker<T, B: BitStream>(
-    reader: &mut ZReader<T>, stream: &mut B,
+    reader: &mut ZReader<T>, stream: &mut B, strict: bool,
 ) -> Result<Marker, DecodeErrors>
 where
     T: ZByteReaderTrait,
 {
+    if strict && (stream.marker().is_some() || !reader.eof()?) {
+        stream.check_scan_padding()?;
+    }
     if let Some(marker) = stream.marker().take() {
         return Ok(marker);
     }
@@ -1574,6 +1596,9 @@ where
                 return Marker::from_u8(r)
                     .ok_or_else(|| DecodeErrors::Format(format!("Unknown marker 0xFF{r:X}")));
             }
+        }
+        if strict {
+            return Err(DecodeErrors::FormatStatic("Expected marker immediately after entropy data"));
         }
     }
     return Err(DecodeErrors::ExhaustedData);

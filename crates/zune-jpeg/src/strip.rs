@@ -61,6 +61,7 @@ struct ScanCursor {
 struct Scan {
     sos: SosParamsSnapshot,
     cursor: ScanCursor,
+    marker_end: usize,
     table_bank: usize,
     restart: usize,
     #[cfg(feature = "arith")]
@@ -133,6 +134,7 @@ impl StripDecoder {
         }
         self.scans.push(Scan {
             sos,
+            marker_end: 0,
             table_bank: self.tables.len().saturating_sub(1),
             restart: decoder.restart_interval,
             #[cfg(feature = "arith")]
@@ -185,6 +187,9 @@ impl StripDecoder {
                 }
                 Err(e) => return Err(e),
             };
+            if self.inter_scan_markers == 0 {
+                self.scans.last_mut().unwrap().marker_end = decoder.stream_position()?;
+            }
             let metadata = !matches!(marker, Marker::SOS | Marker::EOI);
             let final_scan = !decoder.is_progressive && !pending_sequential;
             if !decoder.is_progressive {
@@ -198,7 +203,10 @@ impl StripDecoder {
                 }
             }
             let result = match marker {
-                Marker::EOI => break,
+                Marker::EOI => {
+                    decoder.eoi_offset = Some(decoder.stream_position()?);
+                    break;
+                }
                 Marker::SOS if final_scan => {
                     if decoder.options.strict_mode() {
                         return Err(DecodeErrors::FormatStatic(
@@ -443,6 +451,12 @@ impl StripDecoder {
             if !lenient && (entropy.consumed_marker_padding() || entropy.consumed_past_end()) {
                 return Err(DecodeErrors::ExhaustedData);
             }
+            if !lenient && !partial && stripe + 1 == decoder.mcu_y {
+                crate::mcu_prog::get_marker(&mut decoder.stream, &mut entropy, true)?;
+                if decoder.stream_position()? != scan.marker_end {
+                    return Err(DecodeErrors::FormatStatic("Unexpected marker at scan end"));
+                }
+            }
             if !partial && !decoder.is_progressive && entropy.consumed_past_end() {
                 return Err(DecodeErrors::ExhaustedData);
             }
@@ -529,7 +543,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                     }
                 }
-                self.finish_progressive_mcu(entropy, y + 1 < height || x + 1 < width)?;
+                self.finish_progressive_mcu(entropy, y * width + x + 1, y + 1 < height || x + 1 < width)?;
             }
         }
         self.check_marker_padding(entropy)

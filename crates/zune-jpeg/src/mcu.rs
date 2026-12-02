@@ -713,8 +713,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             // did not discover that marker while decoding coefficients, look
             // for it before treating the image as complete.
             if !all_components_in_first_scan && !*stream.seen_eoi() {
-                match get_marker(&mut self.stream, &mut stream) {
+                match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
                     Ok(Marker::EOI) => {
+                        self.eoi_offset = Some(self.stream_position()?);
                         *stream.seen_eoi() = true;
                         break;
                     }
@@ -768,7 +769,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         if self.expects_dnl {
             let scan_components = self.z_order;
             let scan_component_count = usize::from(self.num_scans);
-            match get_marker(&mut self.stream, &mut stream) {
+            match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
                 Ok(Marker::DNL) => {
                     let length = self.stream.get_u16_be_err()?;
                     if length != 4 {
@@ -819,10 +820,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // So this ensures we reach it
         // Ensure we read EOI
         if !*stream.seen_eoi() && !stopped_at_extra_sos {
-            let marker = get_marker(&mut self.stream, &mut stream);
+            let marker = get_marker(&mut self.stream, &mut stream, self.options.strict_mode());
             match marker {
                 Ok(Marker::EOI) => {
                     self.reassemble_extended_xmp();
+                    self.eoi_offset = Some(self.stream_position()?);
                     *stream.seen_eoi() = true;
                     trace!("Found EOI marker");
                 }
@@ -1232,7 +1234,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.todo = self.todo.wrapping_sub(1);
 
             if self.todo == 0 {
-                let handled_restart = self.consume_due_restart(stream)?;
+                let handled_restart = self.consume_due_restart(stream, mcu_row * mcu_width + j + 1)?;
                 if handled_restart && self.pending_dnl_height.is_none() {
                     // Coefficient buffers (`raw_coeff` and `progressive`)
                     // live on the decoder across `decode_into` calls, so
@@ -1309,8 +1311,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(())
     }
 
-    fn handle_pending_dnl(
-        &mut self, mcu_row: usize,
+    fn handle_pending_dnl<B: BitStream>(
+        &mut self, mcu_row: usize, stream: &B,
     ) -> Result<McuContinuation, DecodeErrors> {
         let height = self
             .pending_dnl_height
@@ -1324,6 +1326,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             return Err(DecodeErrors::Format(format!(
                 "DNL height {height} requires {expected_rows} MCU rows, decoded {decoded_rows}"
             )));
+        }
+        if self.options.strict_mode() {
+            stream.check_scan_padding()?;
         }
         self.pending_dnl_height = None;
         self.pending_dnl_stream_position = None;
@@ -1345,9 +1350,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // But libjpeg-turbo allows it because of some weird reason. so I'll also
         // allow it because of some weird reason.
         if self.pending_dnl_height.is_some() {
-            return self.handle_pending_dnl(mcu_row);
+            return self.handle_pending_dnl(mcu_row, stream);
         }
         let bits_left = stream.bits_left();
+        if self.options.strict_mode() && stream.marker().is_some()
+            && is_last_row
+            && !matches!(stream.marker(), Some(Marker::RST(_)))
+        {
+            stream.check_scan_padding()?;
+        }
         if let Some(m) = stream.marker() {
             if *m == Marker::DNL && self.dnl_image {
                 self.check_cancelled()?;
@@ -1366,7 +1377,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 self.pending_dnl_height = Some(height);
                 self.pending_dnl_stream_position = Some(self.stream.position()?);
-                return self.handle_pending_dnl(mcu_row);
+                return self.handle_pending_dnl(mcu_row, stream);
             }
             let ends_scan = matches!(
                 m,
@@ -1396,6 +1407,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // so let's just ensure if we ever see EOI, we never read past that
                 // ever.
                 // https://github.com/google/libultrahdr
+                self.eoi_offset = Some(self.stream_position()?);
                 *stream.seen_eoi() = true;
             } else if let Marker::RST(_) = m {
                 // Read-ahead can latch RST while buffered MCUs still belong to
@@ -1530,7 +1542,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
             markers_seen += 1;
             restore_inter_scan_on_suspend!(self.check_cancelled());
-            let marker = restore_inter_scan_on_suspend!(get_marker(&mut self.stream, stream));
+            let marker = restore_inter_scan_on_suspend!(get_marker(&mut self.stream, stream, self.options.strict_mode()));
 
             match marker {
                 // Decided before parsing the SOS header: the image is already complete.
@@ -1568,6 +1580,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 Marker::EOI => {
                     self.reassemble_extended_xmp();
+                    self.eoi_offset = Some(self.stream_position()?);
                     *stream.seen_eoi() = true;
                     trace!("Found EOI marker");
                     return Ok(InterScanEnd::Eoi);

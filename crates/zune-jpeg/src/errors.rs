@@ -27,6 +27,8 @@ pub enum DecodeErrors {
     /// Any other thing we do not know but we
     /// don't need to allocate space on the heap
     FormatStatic(&'static str),
+    /// Number of zero fill bits following the last Huffman code.
+    ZeroPadding(u8),
     /// Illegal Magic Bytes
     IllegalMagicBytes(u16),
     /// problems with the Huffman Tables in a Decoder file
@@ -92,6 +94,7 @@ impl Debug for DecodeErrors {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match &self
         {
+            Self::ZeroPadding(n) => write!(f, "{n} zero fill bits after the last Huffman code"),
             Self::Format(ref a) => write!(f, "{a:?}"),
             Self::FormatStatic(a) => write!(f, "{:?}", &a),
 

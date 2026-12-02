@@ -244,6 +244,10 @@ pub(crate) trait BitStream {
     /// Did we find a marker(RST/EOF) during decoding?
     fn marker(&mut self) -> &mut Option<Marker>;
 
+    fn check_scan_padding(&self) -> Result<(), DecodeErrors> {
+        Ok(())
+    }
+
     fn eob_run(&mut self) -> &mut i32;
 
     /// Tell us the bits left the two buffer
@@ -608,6 +612,20 @@ impl BitStream for BitStreamHuffman {
         &mut self.marker
     }
     #[inline(always)]
+    fn check_scan_padding(&self) -> Result<(), DecodeErrors> {
+        let n = self.marker_bits.unwrap_or(self.bits_left);
+        if !self.marker_padding_consumed && n < 8 {
+            if self.aligned_buffer.leading_ones() >= u32::from(n) {
+                return Ok(());
+            }
+            if self.aligned_buffer.leading_zeros() >= u32::from(n) {
+                return Err(DecodeErrors::ZeroPadding(n));
+            }
+        }
+        Err(DecodeErrors::FormatStatic("Invalid entropy padding before marker"))
+    }
+
+    #[inline]
     fn eob_run(&mut self) -> &mut i32 {
         &mut self.eob_run
     }
