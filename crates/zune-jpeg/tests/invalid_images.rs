@@ -923,3 +923,70 @@ fn strict_sequential_symbols_match_with_and_without_coefficients() {
         );
     }
 }
+
+#[test]
+fn indexed_builders_require_strict_baseline_sos_with_cached_headers() {
+    let ycc = &[(1, 1); 3];
+    let mut cases = vec![
+        one_mcu(ycc, &[&[2, 1, 3]]),
+        one_mcu(&[(2, 2); 3], &[&[1, 2, 3]]),
+    ];
+    for params in [[1, 63, 0], [0, 62, 0], [0, 63, 0x10], [0, 63, 1]] {
+        let mut data = one_mcu(ycc, &[&[1, 2, 3]]);
+        let sos = data.windows(2).position(|p| p == [255, 218]).unwrap();
+        data[sos + 11..sos + 14].copy_from_slice(&params);
+        cases.push(data);
+    }
+    for data in cases {
+        let make = || JpegDecoder::new(ZCursor::new(&data));
+        make().decode().unwrap();
+        for cached in [false, true] {
+            for overview in [false, true] {
+                let mut decoder = make();
+                if cached {
+                    decoder.decode_headers().unwrap();
+                }
+                let result = if overview {
+                    decoder
+                        .into_indexed_with_scaled_output(zune_jpeg::JpegScale::Eighth, &mut [0; 12])
+                } else {
+                    decoder.into_indexed()
+                };
+                assert!(
+                    matches!(result, Err(DecodeErrors::SosError(_))),
+                    "cached={cached} overview={overview}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn subsampled_first_component_uses_sequential_luma_output() {
+    use zune_jpeg::JpegScale;
+    for sampling in [&[(1, 1), (2, 1), (1, 1)], &[(1, 1), (1, 2), (1, 1)]] {
+        let mut data = one_mcu(sampling, &[&[1, 2, 3]]);
+        let sof = data.windows(2).position(|p| p == [255, 192]).unwrap();
+        data[sof + 5..sof + 9].copy_from_slice(&[0, 4, 0, 7]);
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+        let make = || JpegDecoder::new_with_options(ZCursor::new(&data), options);
+        let mut decoder = make();
+        decoder.decode_headers().unwrap();
+        let size = decoder.scaled_output_buffer_size(JpegScale::Full).unwrap();
+        let mut frame = vec![0; size];
+        decoder
+            .decode_scaled_into(JpegScale::Full, &mut frame)
+            .unwrap();
+        assert!(decoder.into_indexed().unwrap().is_none());
+        let mut out = vec![91; size];
+        assert!(make()
+            .into_indexed_with_scaled_output(JpegScale::Full, &mut out)
+            .unwrap()
+            .is_none());
+        assert_eq!(out, vec![91; size]);
+        assert!(JpegDecoder::new(ZCursor::new(&data))
+            .into_indexed()
+            .unwrap()
+            .is_some());
+    }
+}

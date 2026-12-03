@@ -540,6 +540,51 @@ fn validate_progression(
     Ok(())
 }
 
+pub(crate) fn validate_strict_sos<T: ZByteReaderTrait>(
+    image: &JpegDecoder<T>, scan: &[usize], spec_start: u8, spec_end: u8, succ_high: u8,
+    succ_low: u8
+) -> Result<(), DecodeErrors> {
+    // T.81 B.2.3 orders components by their position in the frame, independent of their IDs.
+    if let Some(pair) = scan.windows(2).find(|pair| pair[0] >= pair[1]) {
+        return Err(DecodeErrors::SosError(format!(
+            "Component {} is out of frame order in the scan",
+            image.components[pair[1]].id
+        )));
+    }
+    if scan.len() > 1 {
+        let blocks: usize = scan
+            .iter()
+            .map(|&i| {
+                let c = &image.components[i];
+                c.horizontal_sample * c.vertical_sample
+            })
+            .sum();
+        if blocks > 10 {
+            return Err(DecodeErrors::SosError(format!(
+                "Interleaved scan with {blocks} blocks in an MCU, the limit is 10"
+            )));
+        }
+    }
+    if image.info.sof == SOFMarkers::BaselineDct
+        && (spec_start, spec_end, succ_high, succ_low) != (0, 63, 0, 0)
+    {
+        return Err(DecodeErrors::SosError(format!(
+            "Invalid baseline scan, Ss={spec_start} Se={spec_end} Ah={succ_high} Al={succ_low}"
+        )));
+    }
+    if image.is_progressive {
+        validate_progression(
+            &image.components,
+            scan,
+            spec_start,
+            spec_end,
+            succ_high,
+            succ_low
+        )?;
+    }
+    Ok(())
+}
+
 /// Parse a start of scan data
 pub(crate) fn parse_sos<T: ZByteReaderTrait>(
     image: &mut JpegDecoder<T>
@@ -607,38 +652,12 @@ pub(crate) fn parse_sos<T: ZByteReaderTrait>(
                 )));
             }
 
-            // T.81 B.2.3: a scan lists its components in the order of the frame header.
-            if image.options.strict_mode()
-                && huff_assignments
-                    .last()
-                    .is_some_and(|&(previous, _)| usize::from(j) <= previous)
-            {
-                return Err(DecodeErrors::SosError(format!(
-                    "Component {id} is out of frame order in the scan"
-                )));
-            }
-
             huff_assignments.push((usize::from(j), y));
             z_order[i as usize] = j as usize;
 
             let component = &image.components[usize::from(j)];
             if component.vertical_sample != 1 || component.horizontal_sample != 1 {
                 scan_subsampled = true;
-            }
-        }
-
-        // T.81 B.2.3: an interleaved scan has at most 10 blocks in an MCU.
-        if image.options.strict_mode() && ns > 1 {
-            let blocks: usize = huff_assignments
-                .iter()
-                .map(|&(j, _)| {
-                    image.components[j].horizontal_sample * image.components[j].vertical_sample
-                })
-                .sum();
-            if blocks > 10 {
-                return Err(DecodeErrors::SosError(format!(
-                    "Interleaved scan with {blocks} blocks in an MCU, the limit is 10"
-                )));
             }
         }
 
@@ -657,9 +676,9 @@ pub(crate) fn parse_sos<T: ZByteReaderTrait>(
             succ_high,
             succ_low
         )?;
-        if image.is_progressive && image.options.strict_mode() {
-            validate_progression(
-                &image.components,
+        if image.options.strict_mode() {
+            validate_strict_sos(
+                image,
                 &z_order[..usize::from(ns)],
                 spec_start,
                 spec_end,

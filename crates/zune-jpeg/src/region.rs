@@ -5,6 +5,7 @@ use core::mem::size_of;
 use core::ops::Range;
 
 use zune_core::bytestream::ZByteReaderTrait;
+use zune_core::colorspace::ColorSpace;
 
 use crate::bitstream::{BitStream, BitStreamHuffman, SequentialBits};
 use crate::decoder::MAX_COMPONENTS;
@@ -103,9 +104,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// necessary to keep the sparse index within 2 MiB. This pass skips IDCT.
     ///
     /// Returns `Ok(None)` for unsupported layouts, including progressive,
-    /// multi-scan, arithmetic, deferred-height, and color sampling factors above 2.
-    /// Header errors propagate. Pass a borrowed reader
-    /// if the caller needs to reopen it for sequential decoding in that case.
+    /// multi-scan, deferred-height, color sampling factors above 2, and Luma
+    /// output when the first component is subsampled. Arithmetic-coded DCT
+    /// scans return `Ok(None)` with the `arith` feature and a header decode
+    /// error otherwise. Pass a borrowed reader if the caller needs to reopen
+    /// the source for sequential decoding.
     pub fn into_indexed(self) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
         self.build_index(None)
     }
@@ -133,6 +136,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.abort_scaled_sequence();
         self.clear_scan_checkpoints();
         self.prepare_for_scan_decode()?;
+        // The first SOS may have been cached by a lenient header or pixel decode.
+        crate::headers::validate_strict_sos(
+            &self,
+            &self.z_order[..usize::from(self.num_scans)],
+            self.spec_start,
+            self.spec_end,
+            self.succ_high,
+            self.succ_low,
+        )?;
         if usize::from(self.num_scans) != self.components.len() {
             return Ok(None);
         }
@@ -141,7 +153,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.reset_params();
             setup_component_params(&mut self)?;
         }
-        if self.h_max > 2 || self.v_max > 2 {
+        let first = &self.components[0];
+        if self.h_max > 2
+            || self.v_max > 2
+            || (self.options.jpeg_get_out_colorspace() == ColorSpace::Luma
+                && (first.horizontal_sample != self.h_max || first.vertical_sample != self.v_max))
+        {
             return Ok(None);
         }
         if self.options.jpeg_get_max_scans() == 0 {
@@ -150,6 +167,15 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             ));
         }
         self.check_tables::<BitStreamHuffman>()?;
+        // Indexed reconstruction owns its cropped planes, even after a full-width decode.
+        self.upsampler_scratch = Vec::new();
+        for c in &mut self.components {
+            c.raw_coeff = Vec::new();
+            c.upsample_dest = Vec::new();
+            c.row_up = Vec::new();
+            c.row = Vec::new();
+            c.first_row_upsample_dest = Vec::new();
+        }
         let index = if self.restart_interval == 0 {
             Index::Sparse(SparseIndex::new(
                 self.mcu_x,
@@ -328,7 +354,7 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
 
     /// Colorspace of the packed pixels, as resolved from the options and headers.
     #[must_use]
-    pub fn output_colorspace(&self) -> zune_core::colorspace::ColorSpace {
+    pub fn output_colorspace(&self) -> ColorSpace {
         self.decoder.options.jpeg_get_out_colorspace()
     }
 
