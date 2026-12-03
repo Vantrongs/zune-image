@@ -1,4 +1,7 @@
 //! Region fixtures use the RGB frame digests from the sequential decoder at 3274301c.
+#[path = "common/grayscale.rs"]
+mod grayscale;
+
 use core::ops::Range;
 
 use zune_core::bytestream::ZCursor;
@@ -422,10 +425,91 @@ fn indexed_metadata_includes_trailer_xmp() {
     let before = decoder.metadata_bytes();
     let index = decoder.into_indexed().unwrap().unwrap();
     let mut reference = JpegDecoder::new(ZCursor::new(&image));
+    reference.set_skip_indexed_trailer_metadata(true);
     reference.decode().unwrap();
     assert_eq!(reference.xmp().unwrap().as_slice(), xmp);
     assert_eq!(index.metadata_bytes(), before + xmp.len());
     assert_eq!(index.metadata_bytes(), reference.metadata_bytes());
+}
+
+#[test]
+fn skipped_indexed_trailers_preserve_pixels_metadata_and_extent() {
+    for restarts in [false, true] {
+        let (mut image, trailer) = grayscale::with_trailer(restarts, false);
+        // Table definitions before opaque payloads still use the normal parsers.
+        image.splice(
+            trailer..trailer,
+            [0xff, 0xcc, 0, 4, 0, 0x10, 0xff, 0xdd, 0, 4, 0, 3],
+        );
+        let extent = image.len();
+        image.extend(b"container data");
+        let make = || {
+            let mut decoder = JpegDecoder::new(ZCursor::new(&image));
+            decoder.set_skip_indexed_trailer_metadata(true);
+            decoder.decode_headers().unwrap();
+            decoder
+        };
+        let decoder = make();
+        let header_bytes = decoder.metadata_bytes();
+        assert!(header_bytes >= 32 * 1024 - b"Exif\0\0".len());
+        let mut pixels = [0; 8 * 8 * 3];
+        let mut eager = decoder.into_indexed().unwrap().unwrap();
+        assert_eq!(eager.eoi_offset(), extent);
+        eager
+            .decode_region_into(JpegScale::Full, 0..8, 0..8, &mut pixels)
+            .unwrap();
+        assert_eq!(pixels, [128; 8 * 8 * 3]);
+        assert_eq!(eager.metadata_bytes(), header_bytes);
+
+        pixels.fill(0);
+        let mut lazy = make().into_lazy_indexed().unwrap().unwrap();
+        assert_eq!(lazy.eoi_offset(), restarts.then_some(extent));
+        lazy.decode_region_into(JpegScale::Full, 0..8, 0..8, &mut pixels)
+            .unwrap();
+        assert_eq!(pixels, [128; 8 * 8 * 3]);
+        assert_eq!(lazy.eoi_offset(), Some(extent));
+        assert_eq!(lazy.metadata_bytes(), header_bytes);
+    }
+}
+
+#[test]
+fn skipped_indexed_trailers_reject_incomplete_framing_and_bad_markers() {
+    for restarts in [false, true] {
+        let (image, trailer) = grayscale::with_trailer(restarts, true);
+        let invalid = |source: &[u8]| {
+            let make = || {
+                let mut decoder = JpegDecoder::new(ZCursor::new(source));
+                decoder.set_skip_indexed_trailer_metadata(true);
+                decoder
+            };
+            assert!(make().into_indexed().is_err());
+            if restarts {
+                assert!(make().into_lazy_indexed().is_err());
+            } else {
+                let mut lazy = make().into_lazy_indexed().unwrap().unwrap();
+                assert!(lazy
+                    .decode_region_into(JpegScale::Full, 0..8, 0..8, &mut [0; 8 * 8 * 3])
+                    .is_err());
+                assert_eq!(lazy.eoi_offset(), None);
+            }
+        };
+        // One complete ICC segment, then a short EXIF payload or a missing EOI.
+        invalid(&image[..image.len() - 3]);
+        invalid(&image[..image.len() - 2]);
+        for suffix in [
+            &[0xff, 0xe1, 0][..],               // incomplete length
+            &[0xff, 0xfe, 0, 1, 0xff, 0xd9],    // COM length below two
+            &[0xff, 0xda],                      // second SOS
+            &[0xff, 0xd8],                      // unexpected SOI
+            &[0xff, 0xc4, 0, 3, 0, 0xff, 0xd9], // malformed DHT
+            &[0xff, 0xdb, 0, 3, 0, 0xff, 0xd9], // malformed DQT
+            &[0xff, 0xdd, 0, 3, 0, 0xff, 0xd9], // malformed DRI
+            #[cfg(feature = "arith")]
+            &[0xff, 0xcc, 0, 3, 0, 0xff, 0xd9], // odd DAC payload
+        ] {
+            invalid(&[&image[..trailer], &[0xff, 0xfe, 0, 2], suffix].concat());
+        }
+    }
 }
 
 #[test]

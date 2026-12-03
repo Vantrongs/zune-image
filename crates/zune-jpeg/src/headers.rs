@@ -15,7 +15,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::cmp::max;
 
-use zune_core::bytestream::ZByteReaderTrait;
+use zune_core::bytestream::{ZByteReaderTrait, ZReader};
 use zune_core::log::{trace, warn};
 
 use crate::components::{Components, SampleRatios};
@@ -80,6 +80,14 @@ impl<'a> MarkerBody<'a> {
     }
 }
 
+pub(crate) fn marker_body_len<T: ZByteReaderTrait>(
+    stream: &mut ZReader<T>,
+) -> Result<usize, DecodeErrors> {
+    usize::from(stream.get_u16_be_err()?)
+        .checked_sub(2)
+        .ok_or(DecodeErrors::FormatStatic("Marker length < 2"))
+}
+
 /// Read a length-prefixed marker body using the decoder's reusable scratch
 /// buffer, then parse it inside a lexical scope.
 ///
@@ -95,10 +103,7 @@ where
     T: ZByteReaderTrait,
     F: FnOnce(&mut JpegDecoder<T>, MarkerBody<'_>) -> Result<R, DecodeErrors>
 {
-    let length = decoder.stream.get_u16_be_err()?;
-    let body_len = usize::from(length)
-        .checked_sub(2)
-        .ok_or(DecodeErrors::FormatStatic("Marker length < 2"))?;
+    let body_len = marker_body_len(&mut decoder.stream)?;
 
     let mut bytes = core::mem::take(&mut decoder.marker_body_scratch);
     bytes.clear();

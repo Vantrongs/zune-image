@@ -483,6 +483,7 @@ pub struct JpegDecoder<T> {
     /// idempotently. The buffer is reused across markers so header parsing
     /// stays allocation-free in steady state.
     pub(crate) marker_body_scratch:         Vec<u8>,
+    pub(crate) skip_indexed_trailer_metadata: bool,
     /// True when the SOF header carried a height of 0, meaning the actual
     /// number of lines is defined by a DNL marker that follows the first
     /// scan's entropy data. The MCU decode loop will intercept that marker
@@ -2446,6 +2447,7 @@ where
             poll_interval:               CANCEL_POLL_INTERVAL_MCUS,
             stream:                      ZReader::new(buffer),
             eoi_offset: None,
+            skip_indexed_trailer_metadata: false,
             headers_decoded:             false,
             seen_sof:                    false,
             icc_data:                    vec![],

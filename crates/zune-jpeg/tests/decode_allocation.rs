@@ -1,3 +1,7 @@
+#[path = "common/grayscale.rs"]
+mod grayscale;
+
+use grayscale::constant_sequential_grayscale;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -9,6 +13,7 @@ thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static LIVE: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
+    static ALLOCATED: Cell<u64> = const { Cell::new(0) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -43,6 +48,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 fn count(previous: usize, size: usize) {
     if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        ALLOCATED.set(ALLOCATED.get() + size as u64);
         let live = LIVE.get() - previous as isize + size as isize;
         LIVE.set(live);
         PEAK.set(PEAK.get().max(live));
@@ -210,27 +216,6 @@ fn constant_sequential_multi_sos(width: u16, height: u16, ids: &[u8]) -> Vec<u8>
         if bits % 8 != 0 {
             *image.last_mut().unwrap() = (1 << (8 - bits % 8)) - 1;
         }
-    }
-    image.extend_from_slice(&[255, 217]);
-    image
-}
-
-fn constant_sequential_grayscale(width: u16, height: u16, sampling: u8) -> Vec<u8> {
-    let mut image = vec![255, 216, 255, 219, 0, 67, 0];
-    image.extend_from_slice(&[1; 64]);
-    image.extend_from_slice(&[255, 192, 0, 11, 8]);
-    image.extend_from_slice(&height.to_be_bytes());
-    image.extend_from_slice(&width.to_be_bytes());
-    image.extend_from_slice(&[1, 1, sampling, 0]);
-    for class_id in [0x00u8, 0x10] {
-        image.extend_from_slice(&[255, 196, 0, 20, class_id, 1]);
-        image.extend_from_slice(&[0; 16]);
-    }
-    let bits = usize::from(width).div_ceil(8) * usize::from(height).div_ceil(8) * 2;
-    image.extend_from_slice(&[255, 218, 0, 8, 1, 1, 0, 0, 63, 0]);
-    image.resize(image.len() + bits.div_ceil(8), 0);
-    if bits % 8 != 0 {
-        *image.last_mut().unwrap() = (1 << (8 - bits % 8)) - 1;
     }
     image.extend_from_slice(&[255, 217]);
     image
@@ -427,5 +412,44 @@ fn fractional_scaled_workspace() {
         assert_eq!(session.finish().unwrap(), ScanlineStatus::Complete);
         COUNTING.set(false);
         assert!(PEAK.get() as usize <= workspace, "{scale:?}");
+    }
+}
+
+#[test]
+fn indexed_trailer_metadata_has_no_allocation_cost_when_skipped() {
+    use zune_jpeg::JpegScale;
+
+    for restarts in [false, true] {
+        let (image, trailer) = grayscale::with_trailer(restarts, true);
+        let plain = [&image[..trailer], &[0xff, 0xd9]].concat();
+        for lazy in [false, true] {
+            let allocation = |source: &[u8]| {
+                let mut decoder = JpegDecoder::new(ZCursor::new(source));
+                decoder.decode_headers().unwrap();
+                decoder.set_skip_indexed_trailer_metadata(true);
+                // Enable the counter only after parsing the pre-scan EXIF.
+                ALLOCATED.set(0);
+                COUNTING.set(true);
+                let mut pixels = [0; 8 * 8 * 3];
+                if lazy {
+                    let mut index = decoder.into_lazy_indexed().unwrap().unwrap();
+                    index
+                        .decode_region_into(JpegScale::Full, 0..8, 0..8, &mut pixels)
+                        .unwrap();
+                } else {
+                    let mut index = decoder.into_indexed().unwrap().unwrap();
+                    index
+                        .decode_region_into(JpegScale::Full, 0..8, 0..8, &mut pixels)
+                        .unwrap();
+                }
+                COUNTING.set(false);
+                ALLOCATED.get()
+            };
+            assert_eq!(
+                allocation(&image),
+                allocation(&plain),
+                "restarts={restarts}, lazy={lazy}"
+            );
+        }
     }
 }

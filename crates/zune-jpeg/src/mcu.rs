@@ -667,6 +667,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                             marker,
                             &mut stream,
                             all_required_components_seen,
+                            Self::parse_marker_inner,
                         )? {
                             InterScanEnd::Sos => {
                                 if self.dnl_image {
@@ -732,7 +733,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     Ok(marker) => match self.advance_to_next_sos(
                         marker,
                         &mut stream,
-                        all_required_components_seen
+                        all_required_components_seen,
+                        Self::parse_marker_inner,
                     )? {
                         InterScanEnd::Sos => continue 'sos,
                         InterScanEnd::Eoi | InterScanEnd::SosAfterCompleteScan => break
@@ -844,6 +846,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         marker,
                         &mut stream,
                         all_required_components_seen,
+                        Self::parse_marker_inner,
                     )? {
                         InterScanEnd::Sos => {
                             if self.dnl_image {
@@ -1495,15 +1498,34 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             | Marker::DRI
             | Marker::COM
             | Marker::APP(_)) => {
-                let metadata = HeaderAppendStateSnapshot::capture(self);
-                let result = self.advance_to_next_sos(marker, stream, true);
+                let skip_metadata = self.skip_indexed_trailer_metadata;
+                let metadata = (!skip_metadata).then(|| HeaderAppendStateSnapshot::capture(self));
+                let mut parsed_header = false;
+                let result = self.advance_to_next_sos(marker, stream, true, |decoder, marker| {
+                    if skip_metadata && matches!(marker, Marker::APP(_) | Marker::COM) {
+                        decoder.check_cancelled()?;
+                        let len = crate::headers::marker_body_len(&mut decoder.stream)?;
+                        if len > 0 {
+                            // A seek past EOF can succeed. Check the last payload byte.
+                            decoder.stream.skip(len - 1)?;
+                            decoder.stream.read_u8_err()?;
+                        }
+                        return Ok(());
+                    }
+                    parsed_header = true;
+                    decoder.parse_marker_inner(marker)
+                });
                 if result.is_err() {
-                    metadata.rollback(self);
+                    if let Some(metadata) = metadata {
+                        metadata.rollback(self);
+                    }
                 }
-                // Restore first-SOS tables even if trailer parsing was cancelled.
-                let header = self.scan_state.as_ref().unwrap().header_snapshot.clone();
-                self.restore_scan_header_state(&header);
-                setup_component_params(self)?;
+                if parsed_header {
+                    // Restore first-SOS tables even if trailer parsing was cancelled.
+                    let header = self.scan_state.as_ref().unwrap().header_snapshot.clone();
+                    self.restore_scan_header_state(&header);
+                    setup_component_params(self)?;
+                }
                 result.map(|_| ())
             }
             _ => Err(DecodeErrors::FormatStatic(
@@ -1524,6 +1546,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// * `final_scan` - Every component has been decoded, so no further scan is
     ///   expected: lenient completion is preserved, and a following SOS is not
     ///   baseline data
+    /// * `parse_setup_marker` - Consume a setup or metadata segment before the next SOS or EOI
     ///
     /// # Returns
     /// * `Ok(InterScanEnd::Sos)` - Found SOS, ready to continue decoding
@@ -1533,7 +1556,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// * `Err(_)` - Error (too many markers, unexpected marker in strict mode, an SOS
     ///   after a complete scan in strict mode, etc.)
     fn advance_to_next_sos<B: BitStream>(
-        &mut self, first_marker: Marker, stream: &mut B, final_scan: bool
+        &mut self, first_marker: Marker, stream: &mut B, final_scan: bool,
+        mut parse_setup_marker: impl FnMut(&mut Self, Marker) -> Result<(), DecodeErrors>,
     ) -> Result<InterScanEnd, DecodeErrors> {
         // Limit iterations to prevent DoS from malicious files.
 
@@ -1571,7 +1595,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         // Parse the first marker that triggered this call
-        restore_inter_scan_on_suspend!(self.parse_marker_inner(first_marker));
+        restore_inter_scan_on_suspend!(parse_setup_marker(self, first_marker));
         stream.reset();
         B::reset_arith_tables(&mut self.entropy_tables);
 
@@ -1635,13 +1659,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 | Marker::DQT
                 | Marker::DRI
                 | Marker::COM
-                | Marker::DNL => {
+                | Marker::DNL
+                | Marker::APP(_) => {
                     trace!("Parsing inter-scan marker {marker:?}");
-                    restore_inter_scan_on_suspend!(self.parse_marker_inner(marker));
-                }
-                Marker::APP(_) => {
-                    trace!("Parsing inter-scan APP marker {marker:?}");
-                    restore_inter_scan_on_suspend!(self.parse_marker_inner(marker));
+                    restore_inter_scan_on_suspend!(parse_setup_marker(self, marker));
                 }
                 other => {
                     if final_scan {

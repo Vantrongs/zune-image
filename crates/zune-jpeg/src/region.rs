@@ -202,6 +202,14 @@ impl<'a> StripeSink<'a> {
 }
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
+    /// Skip APP and COM payloads after the entropy scan during indexed decoding.
+    /// By default, indexed readers parse and retain trailer metadata. When enabled,
+    /// they validate the framing of these segments through EOI. Coding-table
+    /// markers, pre-scan metadata, and sequential decoding use the usual parsers.
+    pub fn set_skip_indexed_trailer_metadata(&mut self, skip: bool) {
+        self.skip_indexed_trailer_metadata = skip;
+    }
+
     /// Read the headers and check whether the first scan supports indexed decoding.
     /// Leaves the decoder available for indexed or sequential decoding with its
     /// configured options. Index construction still validates the entropy and trailer.
@@ -574,7 +582,8 @@ impl<T: ZByteReaderTrait> RegionDecoder<T, false> {
 
 macro_rules! region_methods {
     () => {
-        /// Heap bytes retained by parsed metadata, including markers after the scan.
+        /// Heap bytes retained by parsed metadata. Includes trailer metadata by default.
+        /// See [`JpegDecoder::set_skip_indexed_trailer_metadata`].
         #[must_use]
         pub fn metadata_bytes(&self) -> usize {
             self.0.decoder.metadata_bytes()
