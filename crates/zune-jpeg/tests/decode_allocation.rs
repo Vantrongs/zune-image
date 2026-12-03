@@ -453,3 +453,138 @@ fn indexed_trailer_metadata_has_no_allocation_cost_when_skipped() {
         }
     }
 }
+
+const LARGE_DHT_BODY_LEN: usize = 65_511;
+
+fn with_trailing_dht(source: &[u8]) -> Vec<u8> {
+    // Twelve 4-bit codes for DC categories 11 down to 0.
+    let mut table = [0; 29];
+    table[4] = 12;
+    table[17..].copy_from_slice(&[11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    let mut image = source[..source.len() - 2].to_vec();
+    for count in [1, LARGE_DHT_BODY_LEN / table.len()] {
+        image.extend([0xff, 0xc4]);
+        image.extend(
+            u16::try_from(2 + count * table.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        for _ in 0..count {
+            image.extend(table);
+        }
+    }
+    image.extend([0xff, 0xd9]);
+    image
+}
+
+#[test]
+fn indexed_readers_release_marker_allocations() {
+    use zune_jpeg::JpegScale;
+
+    for (dri, plain) in [
+        (
+            false,
+            include_bytes!("images/region-444_65x67.jpg").as_slice(),
+        ),
+        (
+            true,
+            include_bytes!("images/region-gray-dri7.jpg").as_slice(),
+        ),
+    ] {
+        let expected = JpegDecoder::new(ZCursor::new(plain)).decode().unwrap();
+        let trailer = with_trailing_dht(plain);
+        let mut header = vec![0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff];
+        header.resize(header.len() + usize::from(u16::MAX) - 2, 0);
+        header.extend_from_slice(&plain[2..]);
+        // A previous sequential decode can leave an expanded first-SOS snapshot at conversion.
+        for (lazy, replay) in [(false, false), (true, false), (true, true)] {
+            let retained = |source: &[u8]| {
+                LIVE.set(0);
+                COUNTING.set(true);
+                let mut decoder = JpegDecoder::new(ZCursor::new(source));
+                if replay {
+                    assert_eq!(decoder.decode().unwrap(), expected);
+                }
+                macro_rules! measure {
+                    ($reader:expr) => {{
+                        let mut reader = $reader.unwrap().unwrap();
+                        let built = LIVE.get();
+                        let scale = JpegScale::Full;
+                        let (w, h) = reader.dimensions(scale);
+                        let mut pixel = [0; 3];
+                        reader
+                            .decode_region_into(scale, w - 1..w, h - 1..h, &mut pixel)
+                            .unwrap();
+                        assert_eq!(pixel, expected[expected.len() - 3..]);
+                        let complete = LIVE.get();
+                        reader
+                            .decode_region_into(scale, 0..1, 0..1, &mut pixel)
+                            .unwrap();
+                        assert_eq!(pixel, expected[..3]);
+                        [built, complete]
+                    }};
+                }
+                let heap = if lazy {
+                    measure!(decoder.into_lazy_indexed())
+                } else {
+                    measure!(decoder.into_indexed())
+                };
+                COUNTING.set(false);
+                heap
+            };
+            let baseline = retained(plain);
+            let dht = retained(&trailer);
+            let app = retained(&header);
+            println!("DRI={dri}, lazy={lazy}, replay={replay}, plain={baseline:?}, trailing DHT={dht:?}, pre-scan APP={app:?}");
+            assert_eq!(dht, baseline);
+            assert_eq!(app, baseline);
+        }
+    }
+}
+
+#[test]
+fn cancelled_indexed_dht_releases_marker_allocations() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zune_jpeg::errors::DecodeErrors;
+    use zune_jpeg::JpegScale;
+
+    let plain = include_bytes!("images/region-444_65x67.jpg").as_slice();
+    let expected = JpegDecoder::new(ZCursor::new(plain)).decode().unwrap();
+    let trailer = with_trailing_dht(plain);
+    LIVE.set(0);
+    LARGEST.set(0);
+    COUNTING.set(true);
+    let mut decoder = JpegDecoder::new(ZCursor::new(&trailer));
+    let armed = AtomicBool::new(true);
+    // The short DHT has committed by the first poll while reading the large DHT body.
+    decoder.set_cancel(move || {
+        LARGEST.get() >= LARGE_DHT_BODY_LEN && armed.swap(false, Ordering::Relaxed)
+    });
+    let mut reader = decoder.into_lazy_indexed().unwrap().unwrap();
+    let base = LIVE.get();
+    assert_eq!(reader.checkpoint_bytes(), 0);
+    let scale = JpegScale::Full;
+    let (w, h) = reader.dimensions(scale);
+    let mut pixel = [0; 3];
+    assert!(matches!(
+        reader.decode_region_into(scale, w - 1..w, h - 1..h, &mut pixel),
+        Err(DecodeErrors::Cancelled)
+    ));
+    assert_eq!(reader.eoi_offset(), None);
+    let cancelled = LIVE.get();
+    let after_checkpoints = base + reader.checkpoint_bytes() as isize;
+    reader
+        .decode_region_into(scale, w - 1..w, h - 1..h, &mut pixel)
+        .unwrap();
+    assert_eq!(pixel, expected[expected.len() - 3..]);
+    assert_eq!(reader.eoi_offset(), Some(trailer.len()));
+    let retried = LIVE.get();
+    reader
+        .decode_region_into(scale, 0..1, 0..1, &mut pixel)
+        .unwrap();
+    assert_eq!(pixel, expected[..3]);
+    COUNTING.set(false);
+    println!("base with checkpoints={after_checkpoints}, cancelled={cancelled}, retried={retried}");
+    assert_eq!(cancelled, after_checkpoints);
+    assert_eq!(retried, after_checkpoints);
+}

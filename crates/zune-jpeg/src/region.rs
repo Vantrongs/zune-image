@@ -416,6 +416,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.reset_params();
             setup_component_params(&mut self)?;
         }
+        self.release_indexed_header_storage();
         // Indexed reconstruction owns its cropped planes, even after a full-width decode.
         self.upsampler_scratch = Vec::new();
         for c in &mut self.components {

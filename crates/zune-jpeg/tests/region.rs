@@ -1225,14 +1225,17 @@ fn sparse_trailer_can_cancel_after_redefining_scan_tables() {
     use zune_jpeg::errors::DecodeErrors;
     let source = include_bytes!("images/region-420.jpg");
     let mut image = source[..source.len() - 2].to_vec();
-    image.extend([255, 221, 0, 4, 0, 7, 255, 254, 0, 3, 42, 255, 217]);
+    // Redefine DC table 0 and the restart interval before the cancellation poll.
+    image.extend([255, 196, 0, 20, 0, 1]);
+    image.extend([0; 15]);
+    image.extend([11, 255, 221, 0, 4, 0, 7, 255, 254, 0, 3, 42, 255, 217]);
     let extent = image.len();
     image.extend_from_slice(b"trailing container");
     let mut decoder = JpegDecoder::new(ZCursor::new(&image));
     let checks = Arc::new(AtomicUsize::new(0));
     let count = checks.clone();
     decoder.set_cancel(move || {
-        count.load(Ordering::Relaxed) > 0 && count.fetch_add(1, Ordering::Relaxed) == 2
+        count.load(Ordering::Relaxed) > 0 && count.fetch_add(1, Ordering::Relaxed) == 4
     });
     decoder.set_cancel_interval(usize::MAX);
     let mut reader = decoder.into_lazy_indexed().unwrap().unwrap();

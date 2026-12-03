@@ -2096,6 +2096,14 @@ where
         self.is_mjpeg = snapshot.is_mjpeg;
     }
 
+    // The active tables now match the first SOS. Keep its slot mask for a later trailer retry.
+    pub(crate) fn release_indexed_header_storage(&mut self) {
+        self.marker_body_scratch = Vec::new();
+        if let Some(state) = &mut self.scan_state {
+            state.header_snapshot.entropy_tables = None;
+        }
+    }
+
     pub(crate) fn preserve_first_sos_tables(&mut self, changed_slots: u8) {
         if let Some(state) = &mut self.scan_state {
             let snapshot = &mut state.header_snapshot;

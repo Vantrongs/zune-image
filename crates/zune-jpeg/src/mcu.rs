@@ -1524,6 +1524,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     // Restore first-SOS tables even if trailer parsing was cancelled.
                     let header = self.scan_state.as_ref().unwrap().header_snapshot.clone();
                     self.restore_scan_header_state(&header);
+                    drop(header);
+                    self.release_indexed_header_storage();
                     setup_component_params(self)?;
                 }
                 result.map(|_| ())
