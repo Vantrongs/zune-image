@@ -1,5 +1,6 @@
 //! Random access to validated, single-scan sequential JPEGs.
 
+use alloc::format;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::ops::Range;
@@ -93,6 +94,80 @@ pub struct IndexedJpeg<T> {
 }
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
+    /// Read the headers and check whether the first scan supports indexed decoding.
+    /// Leaves the decoder available for indexed or sequential decoding with its
+    /// configured options. Index construction still validates the entropy and trailer.
+    pub fn can_index(&mut self) -> Result<bool, DecodeErrors> {
+        let options = self.options;
+        self.options = options.set_strict_mode(true);
+        let headers = self.decode_headers();
+        self.options = options;
+        headers?;
+
+        let start = self.scan_state.as_deref().unwrap();
+        if self.info.sof != SOFMarkers::BaselineDct || start.scan_start_expects_dnl {
+            return Ok(false);
+        }
+        // A previous decode may have advanced past the first scan or parsed it leniently.
+        let sos = &start.sos_snapshot;
+        let scan = &sos.z_order[..usize::from(sos.num_scans)];
+        crate::headers::validate_strict_sos(
+            self,
+            scan,
+            sos.spec_start,
+            sos.spec_end,
+            sos.succ_high,
+            sos.succ_low,
+        )?;
+        if scan.len() != self.components.len() {
+            return Ok(false);
+        }
+        let header = &start.header_snapshot;
+        for c in &self.components {
+            if header.qt_tables[usize::from(c.quantization_table_number)].is_none() {
+                return Err(DecodeErrors::DqtError(format!(
+                    "No quantization table for component {:?}",
+                    c.component_id
+                )));
+            }
+        }
+        // A single-component scan always codes one block per MCU.
+        if self.components.len() > 1 {
+            let first = &self.components[0];
+            let luma = self.options.jpeg_get_out_colorspace() == ColorSpace::Luma;
+            if self.components.iter().any(|c| {
+                c.horizontal_sample > 2
+                    || c.vertical_sample > 2
+                    || (luma
+                        && (c.horizontal_sample > first.horizontal_sample
+                            || c.vertical_sample > first.vertical_sample))
+            }) {
+                return Ok(false);
+            }
+        }
+        if self.options.jpeg_get_max_scans() == 0 {
+            return Err(DecodeErrors::FormatStatic(
+                "Indexed scan exceeds the configured scan limit",
+            ));
+        }
+        // setup_component_params supplies standard Huffman tables in slots 0 and 1.
+        for &i in scan {
+            for (slot, offset, kind) in [
+                (sos.dc_huff_tables[i], 0, "DC"),
+                (sos.ac_huff_tables[i], MAX_COMPONENTS, "AC"),
+            ] {
+                if slot >= MAX_COMPONENTS
+                    || (slot > 1 && header.huffman_slots & (1 << (offset + slot)) == 0)
+                {
+                    return Err(DecodeErrors::Format(format!(
+                        "Missing {kind} Huffman table at index {slot}"
+                    )));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Validate the complete entropy stream and build a reusable MCU index.
     /// The validation pass honors cancellation and always checks entropy strictly,
     /// including every component, restart sequence, padding and final scan marker.
@@ -107,10 +182,18 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// multi-scan, deferred-height, color sampling factors above 2, and Luma
     /// output when the first component is subsampled. Arithmetic-coded DCT
     /// scans return `Ok(None)` with the `arith` feature and a header decode
-    /// error otherwise. Pass a borrowed reader if the caller needs to reopen
-    /// the source for sequential decoding.
+    /// error otherwise. Use [`Self::can_index`] before consuming the decoder
+    /// when sequential decoding is needed for unsupported layouts.
     pub fn into_indexed(self) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
-        self.build_index(None)
+        self.build_index(None, None)
+    }
+
+    /// Build an index with an additional borrowed cancellation check polled
+    /// at the configured MCU interval during entropy validation.
+    pub fn into_indexed_with_poll(
+        self, is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
+        self.build_index(None, Some(is_cancelled))
     }
 
     /// Build the same validated index as [`Self::into_indexed`] and write a
@@ -120,53 +203,34 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     pub fn into_indexed_with_scaled_output(
         self, scale: JpegScale, out: &mut [u8],
     ) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
-        self.build_index(Some((scale, out)))
+        self.build_index(Some((scale, out)), None)
+    }
+
+    /// Like [`Self::into_indexed_with_scaled_output`] with an additional
+    /// borrowed cancellation check polled at the configured MCU interval.
+    pub fn into_indexed_with_scaled_output_with_poll(
+        self, scale: JpegScale, out: &mut [u8], is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
+        self.build_index(Some((scale, out)), Some(is_cancelled))
     }
 
     fn build_index(
-        mut self, overview: Option<(JpegScale, &mut [u8])>,
+        mut self, overview: Option<(JpegScale, &mut [u8])>, poll: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
-        self.options = self.options.set_strict_mode(true);
-        self.decode_headers()?;
-        if self.info.sof != SOFMarkers::BaselineDct || self.scan_starts_with_unknown_height() {
+        if !self.can_index()? {
             return Ok(None);
         }
+        self.options = self.options.set_strict_mode(true);
         self.abort_raw_pull_sequence();
         self.abort_scanline_sequence();
         self.abort_scaled_sequence();
         self.clear_scan_checkpoints();
         self.prepare_for_scan_decode()?;
-        // The first SOS may have been cached by a lenient header or pixel decode.
-        crate::headers::validate_strict_sos(
-            &self,
-            &self.z_order[..usize::from(self.num_scans)],
-            self.spec_start,
-            self.spec_end,
-            self.succ_high,
-            self.succ_low,
-        )?;
-        if usize::from(self.num_scans) != self.components.len() {
-            return Ok(None);
-        }
         setup_component_params(&mut self)?;
         if self.num_scans == 1 && self.is_interleaved {
             self.reset_params();
             setup_component_params(&mut self)?;
         }
-        let first = &self.components[0];
-        if self.h_max > 2
-            || self.v_max > 2
-            || (self.options.jpeg_get_out_colorspace() == ColorSpace::Luma
-                && (first.horizontal_sample != self.h_max || first.vertical_sample != self.v_max))
-        {
-            return Ok(None);
-        }
-        if self.options.jpeg_get_max_scans() == 0 {
-            return Err(DecodeErrors::FormatStatic(
-                "Indexed scan exceeds the configured scan limit",
-            ));
-        }
-        self.check_tables::<BitStreamHuffman>()?;
         // Indexed reconstruction owns its cropped planes, even after a full-width decode.
         self.upsampler_scratch = Vec::new();
         for c in &mut self.components {
@@ -189,7 +253,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             decoder: self,
             index,
         };
-        indexed.validate(overview)?;
+        indexed.validate(overview, poll)?;
         Ok(Some(indexed))
     }
 
@@ -250,7 +314,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 }
 
 impl<T: ZByteReaderTrait> IndexedJpeg<T> {
-    fn validate(&mut self, overview: Option<(JpegScale, &mut [u8])>) -> Result<(), DecodeErrors> {
+    fn validate(
+        &mut self, overview: Option<(JpegScale, &mut [u8])>, poll: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), DecodeErrors> {
         let d = &mut self.decoder;
         let mut stream = BitStreamHuffman::new();
         stream.set_strict(true);
@@ -280,7 +346,7 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
             }
             let mut next_checkpoint = 0;
             for col in 0..d.mcu_x {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled_with_poll(poll) {
                     return Err(DecodeErrors::Cancelled);
                 }
                 let ordinal = row * d.mcu_x + col;
@@ -329,6 +395,12 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
             Index::Restarts(Offsets::Large(v)) => v.capacity() * size_of::<usize>(),
             Index::Sparse(s) => s.allocation_bytes(),
         }
+    }
+
+    /// Heap bytes retained by parsed metadata, including markers after the scan.
+    #[must_use]
+    pub fn metadata_bytes(&self) -> usize {
+        self.decoder.metadata_bytes()
     }
 
     /// Byte offset immediately after the validated EOI. Compare to the container
@@ -437,6 +509,23 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
     pub fn decode_region_into(
         &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>, out: &mut [u8],
     ) -> Result<usize, DecodeErrors> {
+        self.decode_region(scale, columns, rows, out, None)
+    }
+
+    /// Like [`Self::decode_region_into`] with an additional borrowed cancellation
+    /// check polled at the configured MCU interval, including during seek prefixes.
+    /// After cancellation the index can be reused. Discard any partial output.
+    pub fn decode_region_into_with_poll(
+        &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>, out: &mut [u8],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize, DecodeErrors> {
+        self.decode_region(scale, columns, rows, out, Some(is_cancelled))
+    }
+
+    fn decode_region(
+        &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>, out: &mut [u8],
+        poll: Option<&dyn Fn() -> bool>,
+    ) -> Result<usize, DecodeErrors> {
         let (width, height) = self.dimensions(scale);
         if columns.is_empty() || rows.is_empty() || columns.end > width || rows.end > height {
             return Err(DecodeErrors::FormatStatic("Invalid scaled pixel region"));
@@ -484,7 +573,7 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
             let base = row * d.mcu_x;
             let first = base + xc.start;
             for ordinal in start..base + xc.end {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled_with_poll(poll) {
                     return Err(DecodeErrors::Cancelled);
                 }
                 let output =

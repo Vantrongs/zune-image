@@ -220,7 +220,7 @@ pub(crate) struct SosParamsSnapshot {
 pub(crate) struct ScanHeaderStateSnapshot {
     pub(crate) qt_tables:        [Option<[i32; 64]>; MAX_COMPONENTS],
     entropy_tables: Option<Arc<EntropyTables>>,
-    huffman_slots: u8,
+    pub(crate) huffman_slots:    u8,
     pub(crate) restart_interval: usize,
     pub(crate) input_colorspace: ColorSpace,
     pub(crate) adobe_transform:  Option<u8>,
@@ -414,7 +414,7 @@ pub struct JpegDecoder<T> {
     /// Scan-phase resume state. `Some` from SOS onward; `None` during
     /// header parsing. Boxed so the decoder struct stays compact for the
     /// common one-shot path.
-    scan_state:                             Option<Box<ScanDecodeState>>,
+    pub(crate) scan_state:                       Option<Box<ScanDecodeState>>,
     /// Number of output bytes known to be stable after the most recent
     /// `decode_into` attempt.
     pub(crate) pixels_decoded:              usize,
@@ -3343,9 +3343,8 @@ where
         if n == Marker::SOS {
             self.resolve_input_colorspace()?;
             trace!("Input colorspace {:?}", self.input_colorspace);
-            self.headers_decoded = true;
-
             self.enter_scan_state()?;
+            self.headers_decoded = true;
             return Ok(MarkerStep::EnteredScan);
         }
 

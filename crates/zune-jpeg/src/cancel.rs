@@ -108,12 +108,20 @@ impl Debounced {
     /// (cheaply) in between.
     #[inline]
     pub(crate) fn is_cancelled(&mut self) -> bool {
-        let Some(check) = &self.check else {
+        self.is_cancelled_with_poll(None)
+    }
+
+    #[inline]
+    pub(crate) fn is_cancelled_with_poll(&mut self, poll: Option<&dyn Fn() -> bool>) -> bool {
+        if self.check.is_none() && poll.is_none() {
             return false;
-        };
+        }
         if self.countdown == 0 {
             self.countdown = self.interval - 1;
-            check.is_cancelled()
+            self.check
+                .as_ref()
+                .is_some_and(|check| check.is_cancelled())
+                || poll.is_some_and(|f| f())
         } else {
             self.countdown -= 1;
             false

@@ -273,6 +273,222 @@ fn unsupported_scans_and_invalid_regions_are_explicit() {
 }
 
 #[test]
+fn unsupported_preflight_preserves_sequential_output_and_options() {
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+
+    for (source, format) in [
+        (
+            include_bytes!("images/progressive-ycck.jpg").as_slice(),
+            ColorSpace::RGB,
+        ),
+        (
+            include_bytes!("../../../test-images/jpeg/non_interleaved_420_64x64.jpg").as_slice(),
+            ColorSpace::RGB,
+        ),
+        (
+            include_bytes!("../../../test-images/jpeg/fox410.jpg").as_slice(),
+            ColorSpace::RGB,
+        ),
+        (
+            include_bytes!("../../../test-images/jpeg/lumaa_h_sampled_unused_component.jpg")
+                .as_slice(),
+            ColorSpace::Luma,
+        ),
+    ] {
+        let options = DecoderOptions::default()
+            .set_strict_mode(false)
+            .jpeg_set_out_colorspace(format);
+        let make = || JpegDecoder::new_with_options(ZCursor::new(source), options);
+        let scale = JpegScale::Half;
+        let mut reference = make();
+        reference.decode_headers().unwrap();
+        let size = reference.scaled_output_buffer_size(scale).unwrap();
+        let mut expected = vec![0; size];
+        reference.decode_scaled_into(scale, &mut expected).unwrap();
+
+        let mut decoder = make();
+        assert!(!decoder.can_index().unwrap());
+        assert!(!decoder.options().strict_mode());
+        let mut actual = vec![0x5a; size];
+        decoder.decode_scaled_into(scale, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        assert!(decoder.into_indexed().unwrap().is_none());
+    }
+}
+
+#[test]
+fn checking_eligibility_between_scanlines_preserves_progress() {
+    use zune_jpeg::{ScanlineReadStatus, ScanlineStatus};
+
+    for (source, supported) in [
+        (
+            include_bytes!("images/region-422_65x67.jpg").as_slice(),
+            true,
+        ),
+        (
+            include_bytes!("../../../test-images/jpeg/non_interleaved_420_64x64.jpg").as_slice(),
+            false,
+        ),
+    ] {
+        let expected = JpegDecoder::new(ZCursor::new(source)).decode().unwrap();
+        let mut decoder = JpegDecoder::new(ZCursor::new(source));
+        let mut scanlines = decoder.scanline_output();
+        assert_eq!(scanlines.start().unwrap(), ScanlineStatus::Ready);
+        let stride = scanlines.output_row_bytes().unwrap();
+        let mut row = vec![0; stride];
+        assert_eq!(
+            scanlines.read_scanlines(&mut row, stride).unwrap(),
+            ScanlineReadStatus::RowsProcessed { rows: 1 }
+        );
+        drop(scanlines);
+        assert_eq!(decoder.can_index().unwrap(), supported);
+        let mut scanlines = decoder.scanline_output();
+        assert_eq!(scanlines.output_scanline(), 1);
+        assert_eq!(
+            scanlines.read_scanlines(&mut row, stride).unwrap(),
+            ScanlineReadStatus::RowsProcessed { rows: 1 }
+        );
+        assert_eq!(row, expected[stride..2 * stride]);
+    }
+}
+
+#[test]
+fn preflight_validates_the_first_sos_and_tables_without_entropy() {
+    use zune_core::options::DecoderOptions;
+    use zune_jpeg::errors::DecodeErrors;
+
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let sos = source.windows(2).position(|p| p == [255, 218]).unwrap();
+    let data = sos + 2 + usize::from(u16::from_be_bytes([source[sos + 2], source[sos + 3]]));
+    let mut headers = source[..data].to_vec();
+    let mut decoder = JpegDecoder::new(ZCursor::new(&headers));
+    assert!(decoder.can_index().unwrap());
+    assert!(decoder.into_indexed().is_err());
+
+    headers[data - 2] = 62;
+    for cached in [false, true] {
+        let options = DecoderOptions::default().set_strict_mode(false);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&headers), options);
+        if cached {
+            decoder.decode_headers().unwrap();
+        }
+        assert!(matches!(
+            decoder.can_index(),
+            Err(DecodeErrors::SosError(_))
+        ));
+        assert!(!decoder.options().strict_mode());
+    }
+    headers[data - 2] = 63;
+    let limit = DecoderOptions::default().jpeg_set_max_scans(0);
+    assert!(JpegDecoder::new_with_options(ZCursor::new(&headers), limit)
+        .can_index()
+        .is_err());
+    let sof = headers.windows(2).position(|p| p == [255, 192]).unwrap();
+    headers[sof + 12] = 3;
+    assert!(matches!(
+        JpegDecoder::new(ZCursor::new(&headers)).can_index(),
+        Err(DecodeErrors::DqtError(_))
+    ));
+    headers[sof + 12] = source[sof + 12];
+    headers[sos + 6] = 0x33;
+    assert!(JpegDecoder::new(ZCursor::new(&headers))
+        .can_index()
+        .is_err());
+    headers[0] = 0;
+    assert!(matches!(
+        JpegDecoder::new(ZCursor::new(&headers)).can_index(),
+        Err(DecodeErrors::IllegalMagicBytes(_))
+    ));
+}
+
+#[test]
+fn indexed_metadata_includes_trailer_xmp() {
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let mut image = source[..source.len() - 2].to_vec();
+    let namespace = b"http://ns.adobe.com/xap/1.0/\0";
+    let xmp = b"<x:xmpmeta/>";
+    image.extend([255, 225]);
+    image.extend(
+        u16::try_from(2 + namespace.len() + xmp.len())
+            .unwrap()
+            .to_be_bytes(),
+    );
+    image.extend(namespace);
+    image.extend(xmp);
+    image.extend([255, 217]);
+    let mut decoder = JpegDecoder::new(ZCursor::new(&image));
+    decoder.decode_headers().unwrap();
+    let before = decoder.metadata_bytes();
+    let index = decoder.into_indexed().unwrap().unwrap();
+    let mut reference = JpegDecoder::new(ZCursor::new(&image));
+    reference.decode().unwrap();
+    assert_eq!(reference.xmp().unwrap().as_slice(), xmp);
+    assert_eq!(index.metadata_bytes(), before + xmp.len());
+    assert_eq!(index.metadata_bytes(), reference.metadata_bytes());
+}
+
+#[test]
+fn borrowed_poll_shares_the_mcu_interval_and_cancelled_crop_can_retry() {
+    use core::cell::Cell;
+    use zune_jpeg::errors::DecodeErrors;
+
+    let source = include_bytes!("images/region-444_65x67.jpg");
+    let interval = 8;
+    let make = || {
+        let mut decoder = JpegDecoder::new(ZCursor::new(source));
+        decoder.set_cancel_interval(interval);
+        decoder
+    };
+    let scale = JpegScale::Half;
+    let mut reference = make();
+    reference.decode_headers().unwrap();
+    let mut expected = vec![0; reference.scaled_output_buffer_size(scale).unwrap()];
+    reference.decode_scaled_into(scale, &mut expected).unwrap();
+    let mut pixels = vec![0; expected.len()];
+    let polls = Cell::new(0);
+    let cancel_at = Cell::new(2);
+    let poll = || {
+        polls.set(polls.get() + 1);
+        polls.get() == cancel_at.get()
+    };
+    assert!(matches!(
+        make().into_indexed_with_poll(&poll),
+        Err(DecodeErrors::Cancelled)
+    ));
+    polls.set(0);
+    assert!(matches!(
+        make().into_indexed_with_scaled_output_with_poll(scale, &mut pixels, &poll),
+        Err(DecodeErrors::Cancelled)
+    ));
+    polls.set(0);
+    cancel_at.set(0);
+    let mut index = make()
+        .into_indexed_with_scaled_output_with_poll(scale, &mut pixels, &poll)
+        .unwrap()
+        .unwrap();
+    let (nx, ny) = index.mcu_dimensions();
+    assert_eq!(polls.get(), (nx * ny).div_ceil(interval));
+    assert_eq!(pixels, expected);
+
+    let (w, h) = index.dimensions(scale);
+    pixels.fill(0x5a);
+    polls.set(0);
+    cancel_at.set(2);
+    assert!(matches!(
+        index.decode_region_into_with_poll(scale, 0..w, 0..h, &mut pixels, &poll),
+        Err(DecodeErrors::Cancelled)
+    ));
+    polls.set(0);
+    cancel_at.set(0);
+    let visited = index
+        .decode_region_into_with_poll(scale, 0..w, 0..h, &mut pixels, &poll)
+        .unwrap();
+    assert_eq!(polls.get(), visited.div_ceil(interval));
+    assert_eq!(pixels, expected);
+}
+
+#[test]
 fn packed_formats_and_fractional_scales_match() {
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
@@ -480,7 +696,9 @@ fn overview_and_immediate_random_access_match_sequential() {
             let mut frame = vec![0; len];
             reference.decode_scaled_into(scale, &mut frame).unwrap();
             let mut out = vec![0x5a; len + 1];
-            let mut index = make()
+            let mut decoder = make();
+            assert!(decoder.can_index().unwrap(), "{name}");
+            let mut index = decoder
                 .into_indexed_with_scaled_output(scale, &mut out)
                 .unwrap()
                 .unwrap();
