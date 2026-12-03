@@ -118,6 +118,7 @@ mod tests {
     use crate::color_convert::scalar::{
         ycbcr_to_rgb_inner_16_scalar, ycbcr_to_rgba_inner_16_scalar
     };
+    use alloc::{vec, vec::Vec};
 
     #[test]
     fn native_color_coefficient_precision() {

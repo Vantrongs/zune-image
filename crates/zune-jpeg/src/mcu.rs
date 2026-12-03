@@ -610,10 +610,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     if pull_row_ready && !final_pull_row {
                         return Ok(());
                     }
-                    // This row's coefficient buffers can be reused next, so
-                    // any checkpoint inside the row is no longer valid.
                     if !final_pull_row && self.pending_dnl_height.is_none() {
-                        self.invalidate_scan_checkpoint();
+                        self.finish_row_checkpoint(
+                            i,
+                            scan_mcu_width,
+                            i + 1 < scan_mcu_height && matches!(terminate, McuContinuation::Ok),
+                            pixels_written,
+                        );
                     }
                 }
 
@@ -1474,7 +1477,14 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     pub(crate) fn finish_indexed_scan<B: BitStream>(
         &mut self, stream: &mut B
     ) -> Result<(), DecodeErrors> {
-        match get_marker(&mut self.stream, stream, true)? {
+        let marker = get_marker(&mut self.stream, stream, true)?;
+        self.finish_indexed_marker(marker, stream)
+    }
+
+    pub(crate) fn finish_indexed_marker<B: BitStream>(
+        &mut self, marker: Marker, stream: &mut B,
+    ) -> Result<(), DecodeErrors> {
+        match marker {
             Marker::EOI => {
                 self.eoi_offset = Some(self.stream_position()?);
                 Ok(())
@@ -1485,10 +1495,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             | Marker::DRI
             | Marker::COM
             | Marker::APP(_)) => {
-                self.advance_to_next_sos(marker, stream, true)?;
-                // Trailing markers can redefine the tables used by the indexed scan.
-                self.prepare_for_scan_decode()?;
-                setup_component_params(self)
+                let metadata = HeaderAppendStateSnapshot::capture(self);
+                let result = self.advance_to_next_sos(marker, stream, true);
+                if result.is_err() {
+                    metadata.rollback(self);
+                }
+                // Restore first-SOS tables even if trailer parsing was cancelled.
+                let header = self.scan_state.as_ref().unwrap().header_snapshot.clone();
+                self.restore_scan_header_state(&header);
+                setup_component_params(self)?;
+                result.map(|_| ())
             }
             _ => Err(DecodeErrors::FormatStatic(
                 "Expected end of indexed JPEG scan"

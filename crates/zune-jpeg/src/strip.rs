@@ -13,24 +13,58 @@ use alloc::{boxed::Box, vec::Vec};
 use zune_core::{bytestream::ZByteReaderTrait, colorspace::ColorSpace};
 
 // Bulk reads avoid seeking to check EOF on every entropy byte in file readers.
-fn next_marker<T: ZByteReaderTrait>(
-    decoder: &mut JpegDecoder<T>, resume: &mut usize,
+pub(crate) fn next_marker<T: ZByteReaderTrait>(
+    decoder: &mut JpegDecoder<T>, resume: &mut usize, strict_stuffing: bool,
+    mut restart: impl FnMut(u8, usize) -> Result<(), DecodeErrors>,
 ) -> Result<Marker, DecodeErrors> {
     const BLOCK: usize = 4096;
     let mut scratch = [0; BLOCK];
-    let mut prefix = false;
+    let mut prefix = 0;
     let mut start = *resume;
     loop {
         decoder.check_cancelled()?;
-        let mut marker_code = None;
+        let mut marker = Ok(None);
         let mut scan = |buf: &[u8]| {
             let buf = &buf[..buf.len().min(BLOCK)];
-            for (i, &byte) in buf.iter().enumerate() {
-                if prefix && byte != 0xff && byte != 0 && !(0xd0..=0xd7).contains(&byte) {
-                    marker_code = Some(byte);
-                    return i + 1;
+            let mut i = 0;
+            while i < buf.len() {
+                if prefix == 0 {
+                    let Some(offset) = memchr::memchr(0xff, &buf[i..]) else {
+                        break;
+                    };
+                    i += offset + 1;
+                    prefix = 1;
+                    continue;
                 }
-                prefix = byte == 0xff;
+                let code = buf[i];
+                i += 1;
+                match code {
+                    0xff => {
+                        prefix = 2;
+                        continue;
+                    }
+                    0 if strict_stuffing && prefix == 2 => {
+                        marker = Err(DecodeErrors::FormatStatic(
+                            "Marker fill before stuffed entropy byte",
+                        ));
+                        return i;
+                    }
+                    0 => {}
+                    0xd0..=0xd7 => {
+                        let after = start
+                            .checked_add(i)
+                            .ok_or(DecodeErrors::FormatStatic("Scan offset exceeds usize"));
+                        if let Err(e) = after.and_then(|pos| restart(code - 0xd0, pos)) {
+                            marker = Err(e);
+                            return i;
+                        }
+                    }
+                    _ => {
+                        marker = Ok(Some(code));
+                        return i;
+                    }
+                }
+                prefix = 0;
             }
             buf.len()
         };
@@ -50,12 +84,12 @@ fn next_marker<T: ZByteReaderTrait>(
         start = start
             .checked_add(count)
             .ok_or(DecodeErrors::FormatStatic("Scan offset exceeds usize"))?;
-        if let Some(code) = marker_code {
+        if let Some(code) = marker? {
             *resume = start - 2;
             return Marker::from_u8(code)
                 .ok_or(DecodeErrors::FormatStatic("Unknown inter-scan marker"));
         }
-        *resume = start - usize::from(prefix);
+        *resume = start - usize::from(prefix != 0);
     }
 }
 
@@ -192,7 +226,7 @@ impl StripDecoder {
         loop {
             let pending_sequential = !decoder.is_progressive
                 && self.seen[..decoder.components.len()].contains(&false);
-            let marker = match next_marker(decoder, &mut self.resume) {
+            let marker = match next_marker(decoder, &mut self.resume, false, |_, _| Ok(())) {
                 Ok(marker) => marker,
                 Err(e)
                     if allow_truncated

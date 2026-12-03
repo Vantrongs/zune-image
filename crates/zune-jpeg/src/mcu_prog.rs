@@ -1613,6 +1613,7 @@ mod tests {
     use alloc::rc::Rc;
     #[cfg(feature = "std")]
     use alloc::sync::Arc;
+    use alloc::{vec, vec::Vec};
     #[cfg(feature = "std")]
     use core::cell::{Cell, RefCell};
     #[cfg(feature = "std")]

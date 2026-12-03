@@ -30,6 +30,7 @@ default = ["x86", "neon", "std"]
 
 
 [dependencies]
+memchr = { version = "2", default-features = false }
 zune-core = { path = "../zune-core", version = "0.5.4" }
 
 

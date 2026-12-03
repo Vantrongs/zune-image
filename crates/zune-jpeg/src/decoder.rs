@@ -2349,16 +2349,26 @@ where
         Ok(())
     }
 
-    /// Drop the active scan checkpoint, if any.
-    ///
-    /// Called from the single-SOS baseline path after each row's
-    /// `post_process` succeeds, and after a later SOS is fully parsed in the
-    /// multi-SOS path (`advance_to_next_sos`). In the single-SOS case the next
-    /// iteration of the outer loop will overwrite `Components::raw_coeff`, so
-    /// any checkpoint that pointed at the just-processed row is no longer safe
-    /// to resume to. New checkpoints get recorded as RSTs fire in the next row;
-    /// if EOF happens before the next row's first RST, the scan falls back to
-    /// replaying from scan start.
+    pub(crate) fn finish_row_checkpoint(
+        &mut self, row: usize, columns: usize, more_rows: bool, written: usize,
+    ) {
+        let Some(state) = self.scan_state.as_deref_mut() else {
+            return;
+        };
+        let Some(point) = state.scan_checkpoint.as_deref_mut() else {
+            return;
+        };
+        // A restart exactly at row end needs no coefficients from the finished
+        // row. Any earlier checkpoint would resume into planes reused next row.
+        if more_rows && point.mcu_row == row && point.mcu_col == columns {
+            point.mcu_row += 1;
+            point.mcu_col = 0;
+            point.pixels_written = written;
+        } else {
+            state.scan_checkpoint = None;
+        }
+    }
+
     pub(crate) fn invalidate_scan_checkpoint(&mut self) {
         if let Some(state) = self.scan_state.as_mut() {
             state.scan_checkpoint = None;
@@ -4013,7 +4023,9 @@ where
                     comp.dc_diff = 0;
                 }
             } else if let Some(view) = checkpoint_view {
-                self.stream.set_position(view.stream_position)?;
+                if self.stream_position().ok() != Some(view.stream_position) {
+                    self.stream.set_position(view.stream_position)?;
+                }
                 self.todo = view.todo;
                 self.pixels_decoded = view.pixels_written;
                 // Restore DC predictor state from the checkpoint.
@@ -4615,6 +4627,7 @@ impl ImageInfo {
 
 #[cfg(test)]
 mod extended_xmp_tests {
+    use alloc::vec;
     use zune_core::bytestream::ZCursor;
 
     use super::{ExtendedXmpSegment, HeaderAppendStateSnapshot, JpegDecoder};
@@ -4712,6 +4725,7 @@ mod extended_xmp_tests {
 
 #[cfg(test)]
 mod planar_layout_helpers {
+    use alloc::{vec, vec::Vec};
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;

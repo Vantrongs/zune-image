@@ -181,6 +181,7 @@ pub fn generic_sampler() -> UpSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     #[test]
     fn narrow_chroma_policy_uses_visible_width() {

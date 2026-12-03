@@ -757,3 +757,349 @@ fn one_row_crops_can_cancel_inside_prefix_or_visible_mcus_and_retry() {
         compare(&mut index, &frame, scale, x, 0..1);
     }
 }
+
+#[test]
+fn lazy_crops_and_strict_stripes_match_sequential() {
+    use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+    for &(name, source, _) in CASES {
+        let color = match name {
+            "region-cmyk" | "region-ycck" => ColorSpace::CMYK,
+            "region-gray-dri7" => ColorSpace::Luma,
+            _ => ColorSpace::RGB,
+        };
+        let n = color.num_components();
+        let make = || {
+            JpegDecoder::new_with_options(
+                ZCursor::new(source),
+                DecoderOptions::default().jpeg_set_out_colorspace(color),
+            )
+        };
+        let mut reference = make();
+        reference.decode_headers().unwrap();
+        for scale in SCALES {
+            let mut reader = make().into_lazy_indexed().unwrap().unwrap();
+            let (w, h) = reader.dimensions(scale);
+            let mut frame = vec![0; w * h * n];
+            reference.decode_scaled_into(scale, &mut frame).unwrap();
+            let mut next = 0;
+            let index = make()
+                .into_indexed_with_stripes(scale, |y, stripe| {
+                    assert_eq!(y, next);
+                    next += stripe.len() / (w * n);
+                    assert_eq!(stripe, &frame[y * w * n..next * w * n], "{name} {scale:?}");
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(next, h);
+            assert_eq!(index.eoi_offset(), source.len());
+            for (x, y) in [
+                (0..1, 0..1),
+                (w / 2..w, h / 3..h / 2 + 1),
+                (w - 1..w, h - 1..h),
+                (w / 3..w / 2 + 1, 0..h),
+                (0..w, 0..h),
+            ] {
+                let mut out = vec![0; x.len() * y.len() * n];
+                reader
+                    .decode_region_into(scale, x.clone(), y.clone(), &mut out)
+                    .unwrap();
+                for (stripe, row) in out.chunks_exact(x.len() * n).zip(y) {
+                    assert_eq!(
+                        stripe,
+                        &frame[(row * w + x.start) * n..(row * w + x.end) * n],
+                        "{name} {scale:?}"
+                    );
+                }
+            }
+            assert_eq!(reader.eoi_offset(), Some(source.len()));
+            let (nx, ny) = reader.mcu_dimensions();
+            let mut next = 0;
+            assert_eq!(
+                reader
+                    .decode_mcu_region_stripes(scale, 0..nx, 0..ny, |y, stripe| {
+                        assert_eq!(y, next);
+                        next += stripe.len() / (w * n);
+                        assert_eq!(stripe, &frame[y * w * n..next * w * n]);
+                        Ok(())
+                    })
+                    .unwrap(),
+                nx * ny
+            );
+            assert_eq!(next, h);
+        }
+    }
+}
+
+#[test]
+fn restart_structure_is_checked_now_and_whole_interval_entropy_on_visit() {
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let rst = |code| source.windows(2).position(|p| p == [255, code]).unwrap();
+    // Insert a plain entropy byte at the end of interval two. Its first
+    // requested MCU still decodes, but strict padding at its end must fail.
+    let mut image = source.to_vec();
+    image.insert(rst(209), 0x55);
+    let extent = image.len();
+    image.extend_from_slice(b"container trailer\xff\xd9");
+    let make = || JpegDecoder::new(ZCursor::new(&image));
+    assert!(make().into_indexed().is_err());
+    let mut lazy = make().into_lazy_indexed().unwrap().unwrap();
+    assert_eq!(lazy.eoi_offset(), Some(extent));
+    let mut rgb = [0; 3];
+    assert_eq!(
+        lazy.decode_region_into(JpegScale::Eighth, 0..1, 0..1, &mut rgb)
+            .unwrap(),
+        7
+    );
+    assert!(lazy
+        .decode_region_into(JpegScale::Eighth, 7..8, 0..1, &mut rgb)
+        .is_err());
+    assert_eq!(
+        lazy.decode_region_into(JpegScale::Eighth, 14..15, 0..1, &mut rgb)
+            .unwrap(),
+        7
+    );
+
+    for (offset, code, valid) in [
+        (rst(208), 208, true),
+        (rst(209), 210, false),
+        (rst(217), 217, true),
+    ] {
+        let mut image = source.to_vec();
+        image.splice(offset..offset + 2, [255, 255, 255, code]);
+        assert_eq!(
+            JpegDecoder::new(ZCursor::new(image))
+                .into_lazy_indexed()
+                .is_ok(),
+            valid
+        );
+    }
+    let mut missing = source.to_vec();
+    missing.drain(rst(208)..rst(208) + 2);
+    let mut extra = source.to_vec();
+    extra.splice(rst(217)..rst(217), [255, 208]);
+    let mut filled_stuff = source.to_vec();
+    let sos = source.windows(2).position(|p| p == [255, 218]).unwrap();
+    let stuffed = sos
+        + source[sos..]
+            .windows(2)
+            .position(|p| p == [255, 0])
+            .unwrap();
+    filled_stuff.insert(stuffed, 255);
+    let mut bad_trailer = source[..source.len() - 2].to_vec();
+    bad_trailer.extend([255, 254, 0, 3, 42]);
+    for image in [missing, extra, filled_stuff, bad_trailer] {
+        assert!(JpegDecoder::new(ZCursor::new(image))
+            .into_lazy_indexed()
+            .is_err());
+    }
+}
+
+#[test]
+fn sparse_frontier_reuses_prefix_and_retries_after_cancellation() {
+    use std::cell::Cell;
+    use zune_jpeg::errors::DecodeErrors;
+    let source = include_bytes!("images/region-420.jpg");
+    let make = || JpegDecoder::new(ZCursor::new(source));
+    let mut decoder = make();
+    decoder.set_cancel_interval(1);
+    let mut reader = decoder.into_lazy_indexed().unwrap().unwrap();
+    let scale = JpegScale::Eighth;
+    let (nx, ny) = reader.mcu_dimensions();
+    let (w, h) = reader.dimensions(scale);
+    let (_, dy) = reader.mcu_size(scale);
+    assert_eq!(reader.eoi_offset(), None);
+    assert_eq!(reader.checkpoint_bytes(), 0);
+    let mut pixels = vec![0; w * h * 3];
+    assert_eq!(
+        reader
+            .decode_region_into(scale, 0..w, 0..dy, &mut pixels)
+            .unwrap(),
+        nx
+    );
+    assert_eq!(
+        reader
+            .decode_region_into(scale, 0..w, dy..2 * dy, &mut pixels)
+            .unwrap(),
+        nx
+    );
+    assert_eq!(reader.eoi_offset(), None);
+
+    let polls = Cell::new(0);
+    pixels.fill(0x5a);
+    assert!(matches!(
+        reader.decode_region_into_with_poll(scale, 0..w, 0..h, &mut pixels, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() == 3 * nx + 2
+        }),
+        Err(DecodeErrors::Cancelled)
+    ));
+    assert!(pixels[..3 * w * dy * 3].iter().all(|&b| b == 0));
+    assert!(pixels[3 * w * dy * 3..].iter().all(|&b| b == 0x5a));
+    let mut reference = make();
+    let mut expected = vec![0; pixels.len()];
+    reference.decode_scaled_into(scale, &mut expected).unwrap();
+    assert_eq!(
+        reader
+            .decode_region_into(scale, 0..w, 0..h, &mut pixels)
+            .unwrap(),
+        nx * ny
+    );
+    assert_eq!(pixels, expected);
+    assert_eq!(reader.eoi_offset(), Some(source.len()));
+    assert!(reader.checkpoint_bytes() <= 2 * 1024 * 1024);
+    let count = reader
+        .decode_region_into(scale, w - 1..w, 0..1, &mut pixels)
+        .unwrap();
+    assert!(count <= 32);
+}
+
+#[test]
+fn wide_stripes_visit_each_mcu_once_and_callback_errors_propagate() {
+    use zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+    use zune_jpeg::errors::DecodeErrors;
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let marker = |code| source.windows(2).position(|p| p == [255, code]).unwrap();
+    let sof = marker(192);
+    let sos = marker(218);
+    let start = sos + 2 + usize::from(u16::from_be_bytes([source[sos + 2], source[sos + 3]]));
+    let interval = &source[start..marker(208)];
+    let mut image = source[..start].to_vec();
+    image[sof + 5..sof + 9].copy_from_slice(&[0, 39, 0x36, 0xb0]); // 14,000 by 39
+    for i in 0..1250 {
+        if i > 0 {
+            image.extend([255, 208 + ((i - 1) % 8) as u8]);
+        }
+        image.extend_from_slice(interval);
+    }
+    image.extend([255, 217]);
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let polls = Arc::new(AtomicUsize::new(0));
+    let make = || {
+        let mut d = JpegDecoder::new_with_options(
+            ZCursor::new(&image),
+            DecoderOptions::default()
+                .set_max_width(14000)
+                .jpeg_set_out_colorspace(ColorSpace::Luma),
+        );
+        d.set_cancel_interval(1);
+        let count = polls.clone();
+        d.set_cancel(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        d
+    };
+    let expected = make().decode().unwrap();
+    assert!(matches!(
+        make().into_indexed_with_stripes(JpegScale::Full, |row, _| {
+            if row > 0 {
+                Err(DecodeErrors::Cancelled)
+            } else {
+                Ok(())
+            }
+        }),
+        Err(DecodeErrors::Cancelled)
+    ));
+    macro_rules! check {
+        ($reader:expr) => {{
+            let mut reader = $reader.unwrap().unwrap();
+            let (nx, ny) = reader.mcu_dimensions();
+            let mut pixels = Vec::new();
+            assert!(matches!(
+                reader.decode_mcu_region_stripes(JpegScale::Full, 0..nx, 0..ny, |_, _| Err(
+                    DecodeErrors::Cancelled
+                )),
+                Err(DecodeErrors::Cancelled)
+            ));
+            polls.store(0, Ordering::Relaxed);
+            let visits = reader
+                .decode_mcu_region_stripes(JpegScale::Full, 0..nx, 0..ny, |row, stripe| {
+                    assert_eq!(row * 14000, pixels.len());
+                    pixels.extend_from_slice(stripe);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(polls.load(Ordering::Relaxed), 8750);
+            assert_eq!(visits, 8750);
+            assert_eq!(pixels, expected);
+            pixels.fill(0);
+            assert_eq!(
+                reader
+                    .decode_region_into(JpegScale::Full, 0..14000, 0..39, &mut pixels)
+                    .unwrap(),
+                visits
+            );
+            assert_eq!(pixels, expected);
+        }};
+    }
+    check!(make().into_indexed());
+    check!(make().into_lazy_indexed());
+}
+
+#[test]
+fn sparse_trailer_can_cancel_after_redefining_scan_tables() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use zune_jpeg::errors::DecodeErrors;
+    let source = include_bytes!("images/region-420.jpg");
+    let mut image = source[..source.len() - 2].to_vec();
+    image.extend([255, 221, 0, 4, 0, 7, 255, 254, 0, 3, 42, 255, 217]);
+    let extent = image.len();
+    image.extend_from_slice(b"trailing container");
+    let mut decoder = JpegDecoder::new(ZCursor::new(&image));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let count = checks.clone();
+    decoder.set_cancel(move || {
+        count.load(Ordering::Relaxed) > 0 && count.fetch_add(1, Ordering::Relaxed) == 2
+    });
+    decoder.set_cancel_interval(usize::MAX);
+    let mut reader = decoder.into_lazy_indexed().unwrap().unwrap();
+    let (nx, ny) = reader.mcu_dimensions();
+    let scale = JpegScale::Eighth;
+    let mut frame = Vec::new();
+    assert!(matches!(
+        reader.decode_mcu_region_stripes(scale, 0..nx, 0..ny, |_, _| {
+            checks.store(1, Ordering::Relaxed);
+            Ok(())
+        }),
+        Err(DecodeErrors::Cancelled)
+    ));
+    assert_eq!(reader.eoi_offset(), None);
+    checks.store(0, Ordering::Relaxed);
+    reader
+        .decode_mcu_region_stripes(scale, 0..nx, 0..ny, |_, stripe| {
+            frame.extend_from_slice(stripe);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reader.eoi_offset(), Some(extent));
+    let mut expected = vec![0; frame.len()];
+    JpegDecoder::new(ZCursor::new(source))
+        .decode_scaled_into(scale, &mut expected)
+        .unwrap();
+    assert_eq!(frame, expected);
+}
+
+#[test]
+fn sparse_corruption_after_initial_region_is_deferred() {
+    let source = include_bytes!("images/region-420.jpg");
+    let broken = &source[..source.len() / 2];
+    let make = || JpegDecoder::new(ZCursor::new(broken));
+    assert!(make().into_indexed().is_err());
+    let mut reader = make().into_lazy_indexed().unwrap().unwrap();
+    let (w, h) = reader.dimensions(JpegScale::Eighth);
+    let mut rgb = [0; 3];
+    reader
+        .decode_region_into(JpegScale::Eighth, 0..1, 0..1, &mut rgb)
+        .unwrap();
+    assert!(reader
+        .decode_region_into(JpegScale::Eighth, w - 1..w, h - 1..h, &mut rgb)
+        .is_err());
+    assert_eq!(reader.eoi_offset(), None);
+}

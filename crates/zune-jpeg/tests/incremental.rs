@@ -211,6 +211,10 @@ impl BufRead for GrowableCursor<'_> {
 }
 
 impl Seek for GrowableCursor<'_> {
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        Ok(self.position as u64)
+    }
+
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let new_pos = match pos {
             SeekFrom::Start(p) => p as i64,

@@ -337,6 +337,8 @@
 #![macro_use]
 extern crate alloc;
 extern crate core;
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
 
 pub use zune_core;
 pub use zune_core::options::JpegScale;
@@ -348,7 +350,7 @@ pub use crate::decoder::{
     ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus
 };
 pub use crate::marker::Marker;
-pub use crate::region::IndexedJpeg;
+pub use crate::region::{IndexedJpeg, LazyIndexedJpeg};
 mod bitstream;
 #[cfg(feature = "arith")]
 mod bitstream_arith;

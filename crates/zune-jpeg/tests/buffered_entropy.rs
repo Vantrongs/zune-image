@@ -12,6 +12,8 @@ const CAPACITIES: [usize; 6] = [5, 7, 8, 16, 64, 8192];
 
 struct CountingReader<'a> {
     input: Cursor<&'a [u8]>,
+    read_calls: usize,
+    seeks: usize,
     bytes_read: usize,
     backward_seeks: usize,
     boundary: usize,
@@ -23,6 +25,7 @@ impl Read for CountingReader<'_> {
         let until_boundary = self.boundary.saturating_sub(self.input.position() as usize);
         let len = if until_boundary == 0 { buf.len() } else { buf.len().min(until_boundary) };
         let n = self.input.read(&mut buf[..len])?;
+        self.read_calls += 1;
         self.bytes_read += n;
         Ok(n)
     }
@@ -30,10 +33,15 @@ impl Read for CountingReader<'_> {
 
 impl Seek for CountingReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.seeks += 1;
         let previous = self.input.position();
         let next = self.input.seek(pos)?;
         self.backward_seeks += usize::from(next < previous);
         Ok(next)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.input.position())
     }
 }
 
@@ -43,6 +51,8 @@ fn buffered(data: &[u8], capacity: usize, boundary: usize) -> BufReader<Counting
         CountingReader {
             input: Cursor::new(data),
             bytes_read: 0,
+            read_calls: 0,
+            seeks: 0,
             backward_seeks: 0,
             boundary,
         },
@@ -318,5 +328,60 @@ fn overview_and_index_read_entropy_once() {
         drop(index);
         // Preparing the scan may discard the rest of the header's final buffer.
         assert!(reader.get_ref().bytes_read <= data.len() + reader.capacity());
+    }
+}
+
+#[test]
+fn baseline_checkpoints_preserve_buffered_scanlines_and_restore_displaced_input() {
+    use zune_jpeg::{ScanlineReadStatus, ScanlineStatus};
+
+    let data = include_bytes!("images/region-420.jpg");
+    let expected = strict(ZCursor::new(data)).decode().unwrap();
+    for displace in [false, true] {
+        let mut decoder = strict(buffered(data, data.len(), 0));
+        let mut session = decoder.scanline_output_complete();
+        assert_eq!(session.start().unwrap(), ScanlineStatus::Ready);
+        let stride = session.output_row_bytes().unwrap();
+        let mut row = vec![0; stride];
+        for (y, reference) in expected.chunks_exact(stride).enumerate() {
+            if displace && y == 1 {
+                drop(session);
+                decoder.inner_reader().set_position(0).unwrap();
+                session = decoder.scanline_output_complete();
+            }
+            assert_eq!(
+                session.read_scanlines(&mut row, stride).unwrap(),
+                ScanlineReadStatus::RowsProcessed { rows: 1 }
+            );
+            assert_eq!(row, reference);
+        }
+        assert_eq!(session.finish().unwrap(), ScanlineStatus::Complete);
+        drop(session);
+        let reader = decoder.into_inner().into_inner();
+        assert_eq!(reader.seeks, if displace { 2 } else { 0 });
+        assert_eq!(reader.read_calls, if displace { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn restart_offsets_survive_split_marker_prefixes_and_unbuffered_read_ahead() {
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let rst = source.windows(2).position(|p| p == [255, 208]).unwrap();
+    let mut image = source.to_vec();
+    image.splice(rst..rst, [255, 255]);
+    let extent = image.len();
+    image.extend_from_slice(b"container");
+    let frame = strict(ZCursor::new(source)).decode().unwrap();
+    for split in rst..=rst + 4 {
+        let mut input = Unbuffered::new(&image);
+        input.boundary = split;
+        let mut reader = strict(input).into_lazy_indexed().unwrap().unwrap();
+        assert_eq!(reader.eoi_offset(), Some(extent));
+        let (w, h) = reader.dimensions(zune_jpeg::JpegScale::Full);
+        let mut rgb = [0; 3];
+        reader
+            .decode_region_into(zune_jpeg::JpegScale::Full, w - 1..w, h - 1..h, &mut rgb)
+            .unwrap();
+        assert_eq!(rgb, frame[frame.len() - 3..]);
     }
 }

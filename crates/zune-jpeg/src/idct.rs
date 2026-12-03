@@ -117,6 +117,7 @@ pub fn choose_idct_1x1_func(_: &DecoderOptions) -> IDCTPtr {
 #[allow(dead_code)]
 mod tests {
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     fn check_scaled_idct(input: [i32; 64], half: [i16; 16], quarter: [i16; 4], eighth: i16) {
         const STRIDE: usize = 7;
