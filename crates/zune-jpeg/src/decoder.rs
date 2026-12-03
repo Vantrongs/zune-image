@@ -529,7 +529,7 @@ impl McuDecodeOutput<'_, '_> {
         }
     }
 
-    pub(crate) const fn requested_output_stripe(&self) -> Option<usize> {
+    pub(crate) fn requested_output_stripe(&self) -> Option<usize> {
         match self {
             Self::RawPlanes(sink) => sink.requested_stripe,
             Self::Scanlines(sink) => Some(sink.requested_stripe),

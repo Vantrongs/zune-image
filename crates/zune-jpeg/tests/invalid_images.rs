@@ -374,6 +374,11 @@ fn ac_run_past_end_of_block() {
             let case = format!("{layout:?}, {code_len}-bit AC codes");
             let past = ac_run_past_end(layout, code_len, 0x91);
             let at_end = ac_run_past_end(layout, code_len, 0x21);
+            if !matches!(layout, Layout::Progressive) {
+                let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
+                let result = JpegDecoder::new_with_options(ZCursor::new(&past), options).into_indexed();
+                assert!(matches!(result, Err(DecodeErrors::FormatStatic(m)) if m.contains("past the end")), "{case}");
+            }
             match (decode_luma(&past, false), decode_luma(&at_end, false)) {
                 (Ok(a), Ok(b)) if a == b => {}
                 (Ok(_), Ok(_)) => failures.push(format!("{case}: lenient: pixels differ")),

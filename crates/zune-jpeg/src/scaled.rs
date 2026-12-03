@@ -11,6 +11,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use zune_core::bytestream::ZByteReaderTrait;
 
@@ -21,9 +22,7 @@ use crate::idct::scalar::{
     idct_scaled_3x3, idct_scaled_4x4, idct_scaled_5x5, idct_scaled_6x6, idct_scaled_7x7
 };
 use crate::worker::color_convert;
-use crate::JpegDecoder;
-
-use crate::JpegScale;
+use crate::{JpegDecoder, JpegScale};
 
 pub(crate) struct ScaledDecodeState {
     scale:    JpegScale,
@@ -147,6 +146,7 @@ pub(crate) struct ScaledOutput {
     pub(crate) full_planes: bool,
     rows: [Vec<i16>; MAX_COMPONENTS],
     width:  usize,
+    first_pixel: usize,
     planes: Vec<ScaledPlane>
 }
 
@@ -154,12 +154,13 @@ struct ScaledPlane {
     width:             usize,
     height:            usize,
     stride:            usize,
-    strip_rows: usize,
-    origin: usize,
+    strip_rows:        usize,
+    origin:            usize,
     block_size:        usize,
     horizontal_expand: usize,
     vertical_expand:   usize,
     fancy:             bool,
+    fancy_horizontal:  bool,
     transform:         IDCTPtr,
     samples:           Vec<i16>
 }
@@ -191,7 +192,16 @@ pub(crate) fn requires_full_planes<T: ZByteReaderTrait>(
 
 impl ScaledOutput {
     pub(crate) fn new<T: ZByteReaderTrait>(
+        decoder: &JpegDecoder<T>, scale: JpegScale, stripes: bool
+    ) -> Result<Self, DecodeErrors> {
+        Self::with_window(decoder, scale, stripes, None)
+    }
+
+    /// The window contains MCU columns (including filter neighbors) and the
+    /// exact output pixel columns to pack. Plane coordinates are local to it.
+    pub(crate) fn with_window<T: ZByteReaderTrait>(
         decoder: &JpegDecoder<T>, scale: JpegScale, stripes: bool,
+        window: Option<(Range<usize>, Range<usize>)>
     ) -> Result<Self, DecodeErrors> {
         let width = usize::from(decoder.info.width);
         let height = usize::from(decoder.info.height);
@@ -216,6 +226,10 @@ impl ScaledOutput {
         let normalize_gray = stripes && decoder.components.len() == 1;
         let (h_max, v_max) = if normalize_gray { (1, 1) } else { (h_max, v_max) };
         let full_planes = !stripes || requires_full_planes(decoder, minimum, h_max, v_max);
+        let output_width = (width * scale.numerator()).div_ceil(scale.denominator());
+        let (columns, pixels) =
+            window.unwrap_or_else(|| (0..width.div_ceil(h_max * 8), 0..output_width));
+        let first_pixel = pixels.start - columns.start * h_max * minimum;
         let mut planes = Vec::with_capacity(decoder.components.len());
         for component in &decoder.components {
             let (horizontal, vertical) = if normalize_gray {
@@ -238,7 +252,8 @@ impl ScaledOutput {
                 14 => idct_scaled_14x14,
                 _ => unreachable!()
             };
-            let stride = width.div_ceil(h_max * 8) * horizontal * block_size;
+            let stride = columns.len() * horizontal * block_size;
+            let plane_width = (width * horizontal * block_size).div_ceil(h_max * 8);
             let strip_count = height.div_ceil(v_max * 8);
             let rows =
                 (if full_planes { strip_count } else { strip_count.min(2) }) * vertical * block_size;
@@ -246,7 +261,7 @@ impl ScaledOutput {
                 .checked_mul(rows)
                 .ok_or(DecodeErrors::FormatStatic("scaled component size overflow"))?;
             planes.push(ScaledPlane {
-                width: (width * horizontal * block_size).div_ceil(h_max * 8),
+                width: plane_width - columns.start * horizontal * block_size,
                 height: (height * vertical * block_size).div_ceil(v_max * 8),
                 stride,
                 strip_rows: vertical * block_size,
@@ -255,18 +270,19 @@ impl ScaledOutput {
                 horizontal_expand: h_max * minimum / (horizontal * block_size),
                 vertical_expand: v_max * minimum / (vertical * block_size),
                 fancy: minimum > 1,
+                fancy_horizontal: minimum > 1 && plane_width > 2,
                 transform,
                 samples: vec![128; length]
             });
         }
-        let output_width = (width * scale.numerator()).div_ceil(scale.denominator());
         Ok(Self {
             stripe: stripes.then_some(0),
             complete: false,
             full_planes,
             stripe_height: v_max * minimum,
-            rows: core::array::from_fn(|_| vec![0; output_width.div_ceil(16) * 16]),
-            width: output_width,
+            rows: core::array::from_fn(|_| vec![0; pixels.len().div_ceil(16) * 16]),
+            width: pixels.len(),
+            first_pixel,
             planes
         })
     }
@@ -337,7 +353,7 @@ impl ScaledOutput {
     }
 
     pub(crate) fn pack<T: ZByteReaderTrait>(
-        &mut self, decoder: &JpegDecoder<T>, output: &mut [u8], first_row: usize, stride: usize,
+        &mut self, decoder: &JpegDecoder<T>, output: &mut [u8], first_row: usize, stride: usize
     ) -> Result<(), DecodeErrors> {
         let padded_width = self.width.div_ceil(16) * 16;
         let rows = &mut self.rows;
@@ -352,14 +368,15 @@ impl ScaledOutput {
             }
             for (plane, samples) in self.planes.iter().zip(rows.iter_mut()) {
                 if plane.horizontal_expand == 1 && plane.vertical_expand == 1 {
-                    let start = plane.row_offset(y);
-                    let width = self.width.min(plane.width);
+                    let left = self.first_pixel.min(plane.width - 1);
+                    let start = plane.row_offset(y) + left;
+                    let width = self.width.min(plane.width - left);
                     samples[..width].copy_from_slice(&plane.samples[start..start + width]);
                     let edge = samples[width - 1];
                     samples[width..self.width].fill(edge);
                 } else {
                     for (x, sample) in samples[..self.width].iter_mut().enumerate() {
-                        *sample = plane.sample(x, y);
+                        *sample = plane.sample(x + self.first_pixel, y);
                     }
                 }
                 let edge = samples[self.width - 1];
@@ -401,13 +418,13 @@ impl ScaledPlane {
         let adjacent_x = if x % 2 == 0 { source_x.saturating_sub(1) } else { source_x + 1 };
         let adjacent_y = if y % 2 == 0 { source_y.saturating_sub(1) } else { source_y + 1 };
         match (self.horizontal_expand, self.vertical_expand) {
-            (2, 1) if self.fancy && self.width > 2 => {
+            (2, 1) if self.fancy_horizontal => {
                 (3 * current + self.at(adjacent_x, source_y) + if x % 2 == 0 { 1 } else { 2 }) >> 2
             }
             (1, 2) if self.fancy => {
                 (3 * current + self.at(source_x, adjacent_y) + if y % 2 == 0 { 1 } else { 2 }) >> 2
             }
-            (2, 2) if self.fancy && self.width > 2 => {
+            (2, 2) if self.fancy_horizontal => {
                 let near = 3 * current + self.at(source_x, adjacent_y);
                 let far = 3 * self.at(adjacent_x, source_y) + self.at(adjacent_x, adjacent_y);
                 (3 * near + far + if x % 2 == 0 { 8 } else { 7 }) >> 4

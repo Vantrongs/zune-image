@@ -339,6 +339,7 @@ extern crate alloc;
 extern crate core;
 
 pub use zune_core;
+pub use zune_core::options::JpegScale;
 
 pub use crate::cancel::{CancelCheck, NeverCancel};
 pub use crate::components::{ComponentID, SampleRatios};
@@ -347,7 +348,7 @@ pub use crate::decoder::{
     ScanlineDecodeSession, ScanlineReadStatus, ScanlineStatus
 };
 pub use crate::marker::Marker;
-pub use zune_core::options::JpegScale;
+pub use crate::region::IndexedJpeg;
 mod bitstream;
 #[cfg(feature = "arith")]
 mod bitstream_arith;
@@ -366,6 +367,7 @@ mod marker;
 mod mcu;
 mod mcu_prog;
 mod misc;
+mod region;
 mod scaled;
 mod strip;
 mod unsafe_utils;

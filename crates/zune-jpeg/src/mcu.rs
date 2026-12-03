@@ -1470,6 +1470,32 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(McuContinuation::Ok)
     }
 
+    /// Complete a validated single-scan image, including optional trailing metadata.
+    pub(crate) fn finish_indexed_scan<B: BitStream>(
+        &mut self, stream: &mut B
+    ) -> Result<(), DecodeErrors> {
+        match get_marker(&mut self.stream, stream, true)? {
+            Marker::EOI => {
+                self.eoi_offset = Some(self.stream_position()?);
+                Ok(())
+            }
+            marker @ (Marker::DAC
+            | Marker::DHT
+            | Marker::DQT
+            | Marker::DRI
+            | Marker::COM
+            | Marker::APP(_)) => {
+                self.advance_to_next_sos(marker, stream, true)?;
+                // Trailing markers can redefine the tables used by the indexed scan.
+                self.prepare_for_scan_decode()?;
+                setup_component_params(self)
+            }
+            _ => Err(DecodeErrors::FormatStatic(
+                "Expected end of indexed JPEG scan"
+            ))
+        }
+    }
+
     /// Scan for the next SOS marker, parsing setup markers along the way.
     ///
     /// This is the unified marker scanning function used after encountering an

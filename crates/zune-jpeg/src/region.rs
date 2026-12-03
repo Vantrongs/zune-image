@@ -1,0 +1,420 @@
+//! Random access to validated, single-scan sequential JPEGs.
+
+use alloc::vec::Vec;
+use core::mem::size_of;
+use core::ops::Range;
+
+use zune_core::bytestream::ZByteReaderTrait;
+
+use crate::bitstream::{BitStream, BitStreamHuffman, SequentialBits};
+use crate::decoder::MAX_COMPONENTS;
+use crate::errors::DecodeErrors;
+use crate::misc::{setup_component_params, SOFMarkers};
+use crate::scaled::{component_block_size, ScaledOutput};
+use crate::{JpegDecoder, JpegScale};
+
+/// Maximum distance between entropy checkpoints in a row without restart markers.
+const COLUMN_INTERVAL: usize = 32;
+
+struct Checkpoint {
+    position: usize,
+    bits: SequentialBits,
+    predictions: [i32; MAX_COMPONENTS],
+}
+
+enum Offsets {
+    Small(Vec<u32>),
+    Large(Vec<usize>),
+}
+
+impl Offsets {
+    fn push(&mut self, pos: usize) {
+        match self {
+            Self::Small(offsets) => {
+                if let Ok(offset) = u32::try_from(pos) {
+                    offsets.push(offset);
+                } else {
+                    let mut wide: Vec<_> = offsets.iter().map(|&offset| offset as usize).collect();
+                    wide.push(pos);
+                    *self = Self::Large(wide);
+                }
+            }
+            Self::Large(offsets) => offsets.push(pos),
+        }
+    }
+
+    fn get(&self, index: usize) -> usize {
+        match self {
+            Self::Small(offsets) => offsets[index] as usize,
+            Self::Large(offsets) => offsets[index],
+        }
+    }
+}
+
+enum Index {
+    Restarts(Offsets),
+    Sparse(Vec<Checkpoint>),
+}
+
+/// A seek index and its source. The encoded bytes must stay unchanged for its lifetime.
+/// Build once with [`JpegDecoder::into_indexed`], then request crops in any order
+/// and at different scales. Reconstruction uses at most two cropped MCU rows.
+pub struct IndexedJpeg<T> {
+    decoder: JpegDecoder<T>,
+    index: Index,
+}
+
+impl<T: ZByteReaderTrait> JpegDecoder<T> {
+    /// Validate the complete entropy stream and build a reusable MCU index.
+    /// The validation pass honors cancellation and always checks entropy strictly,
+    /// including every component, restart sequence, padding and final scan marker.
+    ///
+    /// Restart-coded scans store the byte position after each restart marker and
+    /// at scan start. A row seeks at most one interval minus one MCU before the
+    /// reconstruction window. Other scans save the bit cursor and DC predictors
+    /// every 32 columns of each coded MCU row. Neither path performs IDCT while
+    /// indexing.
+    ///
+    /// Returns `Ok(None)` for unsupported layouts, including progressive,
+    /// multi-scan, arithmetic, deferred-height, and color sampling factors above 2.
+    /// Header errors propagate. Pass a borrowed reader
+    /// if the caller needs to reopen it for sequential decoding in that case.
+    pub fn into_indexed(mut self) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
+        self.options = self.options.set_strict_mode(true);
+        self.decode_headers()?;
+        if self.info.sof != SOFMarkers::BaselineDct || self.scan_starts_with_unknown_height() {
+            return Ok(None);
+        }
+        self.abort_raw_pull_sequence();
+        self.abort_scanline_sequence();
+        self.abort_scaled_sequence();
+        self.clear_scan_checkpoints();
+        self.prepare_for_scan_decode()?;
+        if usize::from(self.num_scans) != self.components.len() {
+            return Ok(None);
+        }
+        setup_component_params(&mut self)?;
+        if self.num_scans == 1 && self.is_interleaved {
+            self.reset_params();
+            setup_component_params(&mut self)?;
+        }
+        if self.h_max > 2 || self.v_max > 2 {
+            return Ok(None);
+        }
+        if self.options.jpeg_get_max_scans() == 0 {
+            return Err(DecodeErrors::FormatStatic(
+                "Indexed scan exceeds the configured scan limit",
+            ));
+        }
+        self.check_tables::<BitStreamHuffman>()?;
+        let index = if self.restart_interval == 0 {
+            Index::Sparse(Vec::new())
+        } else {
+            Index::Restarts(Offsets::Small(Vec::new()))
+        };
+        let mut indexed = IndexedJpeg {
+            decoder: self,
+            index,
+        };
+        indexed.validate()?;
+        Ok(Some(indexed))
+    }
+
+    // The target, when present, uses crop-local MCU columns and coded MCU rows.
+    fn indexed_mcu(
+        &mut self, stream: &mut BitStreamHuffman, ordinal: usize,
+        mut output: Option<(&mut ScaledOutput, usize, usize)>,
+    ) -> Result<(), DecodeErrors> {
+        for &k in &self.z_order[..usize::from(self.num_scans)] {
+            let c = &mut self.components[k];
+            let (dc, ac) = BitStreamHuffman::get_dc_ac_tables(
+                &mut self.entropy_tables,
+                c.dc_huff_table,
+                c.ac_huff_table,
+            )?;
+            for dy in 0..c.vertical_sample {
+                for dx in 0..c.horizontal_sample {
+                    let Some((ref mut target, col, row)) = output else {
+                        stream.skip_sequential_block(&mut self.stream, dc, ac, &mut c.dc_pred)?;
+                        continue;
+                    };
+                    let mut block = [0; 64];
+                    stream.decode_mcu_block(
+                        &mut self.stream,
+                        dc,
+                        ac,
+                        &c.quantization_table,
+                        &mut block,
+                        &mut c.dc_pred,
+                        &mut c.dc_diff,
+                    )?;
+                    target.write_block(
+                        k,
+                        col * c.horizontal_sample + dx,
+                        row * c.vertical_sample + dy,
+                        &block,
+                    )?;
+                }
+            }
+        }
+        self.check_marker_padding(stream)?;
+        if stream.consumed_past_end() {
+            return Err(DecodeErrors::ExhaustedData);
+        }
+        if self.restart_interval != 0 {
+            self.todo -= 1;
+            if self.todo == 0
+                && !self.consume_due_restart(stream, ordinal + 1)?
+                && ordinal + 1 < self.mcu_x * self.mcu_y
+            {
+                return Err(DecodeErrors::FormatStatic(
+                    "Missing indexed JPEG restart marker",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: ZByteReaderTrait> IndexedJpeg<T> {
+    fn validate(&mut self) -> Result<(), DecodeErrors> {
+        let d = &mut self.decoder;
+        let mut stream = BitStreamHuffman::new();
+        stream.set_strict(true);
+        let mut cancel = d.cancel_debounced(d.mcu_x);
+        for row in 0..d.mcu_y {
+            if cancel.is_cancelled() {
+                return Err(DecodeErrors::Cancelled);
+            }
+            for col in 0..d.mcu_x {
+                let ordinal = row * d.mcu_x + col;
+                match &mut self.index {
+                    Index::Restarts(offsets) if d.todo == d.restart_interval => {
+                        offsets.push(d.stream_position()?);
+                    }
+                    Index::Sparse(entries) if col % COLUMN_INTERVAL == 0 => {
+                        entries.push(Checkpoint {
+                            position: d.stream_position()?,
+                            bits: stream.sequential_bits(),
+                            predictions: core::array::from_fn(|i| {
+                                d.components.get(i).map_or(0, |c| c.dc_pred)
+                            }),
+                        });
+                    }
+                    _ => {}
+                }
+                d.indexed_mcu(&mut stream, ordinal, None)?;
+            }
+        }
+        d.finish_indexed_scan(&mut stream)?;
+        match &mut self.index {
+            Index::Restarts(Offsets::Small(v)) => v.shrink_to_fit(),
+            Index::Restarts(Offsets::Large(v)) => v.shrink_to_fit(),
+            Index::Sparse(v) => v.shrink_to_fit(),
+        }
+        Ok(())
+    }
+
+    /// Retained entropy-index allocation, excluding the source and decoder.
+    #[must_use]
+    pub fn index_bytes(&self) -> usize {
+        match &self.index {
+            Index::Restarts(Offsets::Small(v)) => v.capacity() * size_of::<u32>(),
+            Index::Restarts(Offsets::Large(v)) => v.capacity() * size_of::<usize>(),
+            Index::Sparse(v) => v.capacity() * size_of::<Checkpoint>(),
+        }
+    }
+
+    /// Byte offset immediately after the validated EOI. Compare to the container
+    /// extent when the JPEG must occupy its entire chunk.
+    #[must_use]
+    pub fn eoi_offset(&self) -> usize {
+        self.decoder.eoi_offset().unwrap()
+    }
+
+    /// Number of coded MCU columns and rows, independent of output scale.
+    #[must_use]
+    pub fn mcu_dimensions(&self) -> (usize, usize) {
+        (self.decoder.mcu_x, self.decoder.mcu_y)
+    }
+
+    /// Pixel width and height of a coded MCU at this output scale. Clip the
+    /// right and bottom edges to [`Self::dimensions`] when sizing a crop.
+    #[must_use]
+    pub fn mcu_size(&self, scale: JpegScale) -> (usize, usize) {
+        let side = 8 * scale.numerator() / scale.denominator();
+        (self.decoder.h_max * side, self.decoder.v_max * side)
+    }
+
+    /// Colorspace of the packed pixels, as resolved from the options and headers.
+    #[must_use]
+    pub fn output_colorspace(&self) -> zune_core::colorspace::ColorSpace {
+        self.decoder.options.jpeg_get_out_colorspace()
+    }
+
+    /// Packed output dimensions at the requested scale.
+    #[must_use]
+    pub fn dimensions(&self, scale: JpegScale) -> (usize, usize) {
+        self.decoder.scaled_dimensions(scale).unwrap()
+    }
+
+    fn seek(
+        &mut self, row: usize, col: usize, continuation: Option<(usize, BitStreamHuffman)>,
+    ) -> Result<(usize, BitStreamHuffman), DecodeErrors> {
+        let d = &mut self.decoder;
+        let ordinal = row * d.mcu_x + col;
+        let (start, pos, predictions, stream) = match &self.index {
+            Index::Restarts(offsets) => {
+                let interval = d.restart_interval;
+                let group = ordinal / interval;
+                let mut stream = BitStreamHuffman::new();
+                stream.set_strict(true);
+                (
+                    group * interval,
+                    offsets.get(group),
+                    [0; MAX_COMPONENTS],
+                    stream,
+                )
+            }
+            Index::Sparse(entries) => {
+                let group = col / COLUMN_INTERVAL;
+                let entry = &entries[row * d.mcu_x.div_ceil(COLUMN_INTERVAL) + group];
+                (
+                    row * d.mcu_x + group * COLUMN_INTERVAL,
+                    entry.position,
+                    entry.predictions,
+                    BitStreamHuffman::from_sequential_bits(entry.bits),
+                )
+            }
+        };
+        // A wide crop or a long restart interval can leave the live cursor
+        // closer than the index, including exactly at the next requested MCU.
+        if let Some((next, live)) = continuation {
+            if next >= start {
+                return Ok((next, live));
+            }
+        }
+        d.todo = d.restart_interval;
+        d.stream.set_position(pos)?;
+        for (c, pred) in d.components.iter_mut().zip(predictions) {
+            c.dc_pred = pred;
+        }
+        Ok((start, stream))
+    }
+
+    /// Decode half-open ranges in coded MCU coordinates, clipping the last MCU
+    /// to the image edge. Output is tightly packed in the configured colorspace.
+    /// Returns the number of entropy MCUs visited, including seek prefixes and
+    /// any upsampling neighbors. Bytes beyond the requested region are untouched.
+    pub fn decode_mcu_region_into(
+        &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>, out: &mut [u8],
+    ) -> Result<usize, DecodeErrors> {
+        let (nx, ny) = self.mcu_dimensions();
+        if columns.is_empty() || rows.is_empty() || columns.end > nx || rows.end > ny {
+            return Err(DecodeErrors::FormatStatic("Invalid coded MCU region"));
+        }
+        let (w, h) = self.dimensions(scale);
+        let (dx, dy) = self.mcu_size(scale);
+        self.decode_region_into(
+            scale,
+            columns.start * dx..(columns.end * dx).min(w),
+            rows.start * dy..(rows.end * dy).min(h),
+            out,
+        )
+    }
+
+    /// Decode an exact rectangle in scaled pixel coordinates. Both ranges must
+    /// be nonempty and inside [`Self::dimensions`]. The buffer and work count
+    /// have the same contract as [`Self::decode_mcu_region_into`].
+    pub fn decode_region_into(
+        &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>, out: &mut [u8],
+    ) -> Result<usize, DecodeErrors> {
+        let (width, height) = self.dimensions(scale);
+        if columns.is_empty() || rows.is_empty() || columns.end > width || rows.end > height {
+            return Err(DecodeErrors::FormatStatic("Invalid scaled pixel region"));
+        }
+        let d = &self.decoder;
+        let channels = d.options.jpeg_get_out_colorspace().num_components();
+        let stride = columns
+            .len()
+            .checked_mul(channels)
+            .filter(|n| *n != 0)
+            .ok_or(Self::SIZE_ERROR)?;
+        let length = stride.checked_mul(rows.len()).ok_or(Self::SIZE_ERROR)?;
+        if out.len() < length {
+            return Err(DecodeErrors::TooSmallOutput(length, out.len()));
+        }
+        let side = 8 * scale.numerator() / scale.denominator();
+        let (dx, dy) = self.mcu_size(scale);
+        // Fancy expansion reads the adjacent native sample at an MCU edge.
+        let (mut halo_x, mut halo_y) = (0, 0);
+        if side > 1 {
+            for c in &d.components {
+                let (h, v) = (c.horizontal_sample, c.vertical_sample);
+                let block = component_block_size(side, d.h_max, d.v_max, h, v);
+                if dx == 2 * h * block {
+                    halo_x = 1;
+                }
+                if dy == 2 * v * block {
+                    halo_y = 1;
+                }
+            }
+        }
+        let xc = columns.start.saturating_sub(halo_x) / dx
+            ..(columns.end + halo_x).min(width).div_ceil(dx);
+        let yc =
+            rows.start.saturating_sub(halo_y) / dy..(rows.end + halo_y).min(height).div_ceil(dy);
+        let mut target = ScaledOutput::with_window(d, scale, true, Some((xc.clone(), columns)))?;
+        let mut next = rows.start;
+        let mut visited = 0;
+        let mut continuation = None;
+        for row in yc {
+            self.decoder.check_cancelled()?;
+            target.select_stripe(row, false);
+            let (start, mut stream) = self.seek(row, xc.start, continuation)?;
+            let d = &mut self.decoder;
+            let base = row * d.mcu_x;
+            let first = base + xc.start;
+            for ordinal in start..first {
+                d.indexed_mcu(&mut stream, ordinal, None)?;
+            }
+            for x in xc.clone() {
+                d.indexed_mcu(
+                    &mut stream,
+                    base + x,
+                    Some((&mut target, x - xc.start, row)),
+                )?;
+            }
+            visited += base + xc.end - start;
+            continuation = Some((base + xc.end, stream));
+            let ready = target.ready_rows(height).min(rows.end);
+            if ready > next {
+                let first_byte = (next - rows.start) * stride;
+                let last_byte = (ready - rows.start) * stride;
+                target.pack(d, &mut out[first_byte..last_byte], next, stride)?;
+                next = ready;
+            }
+        }
+        if next != rows.end {
+            return Err(DecodeErrors::FormatStatic("Incomplete indexed JPEG region"));
+        }
+        Ok(visited)
+    }
+
+    const SIZE_ERROR: DecodeErrors =
+        DecodeErrors::FormatStatic("Indexed JPEG region size overflow");
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn restart_offsets_widen_at_the_first_unrepresentable_position() {
+    let mut offsets = Offsets::Small(Vec::new());
+    let last = u32::MAX as usize;
+    for pos in [17, last, last + 128] {
+        offsets.push(pos);
+    }
+    assert_eq!(
+        [offsets.get(0), offsets.get(1), offsets.get(2)],
+        [17, last, last + 128]
+    );
+}

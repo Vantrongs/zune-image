@@ -113,11 +113,8 @@ macro_rules! decode_huff {
 /// entropy data.
 #[derive(Clone, Copy)]
 pub(crate) struct HuffmanBitstreamState {
-    pub(crate) buffer:                  u64,
+    bits:                               SequentialBits,
     pub(crate) aligned_buffer:          u64,
-    pub(crate) bits_left:               u8,
-    pub(crate) marker:                  Option<Marker>,
-    pub(crate) marker_bits:             Option<u8>,
     pub(crate) marker_padding_consumed: bool,
     pub(crate) overread_by:             usize,
     pub(crate) zeros_past_end:          usize,
@@ -320,9 +317,43 @@ pub(crate) struct BitStreamHuffman {
     strict:              bool,
 }
 
+/// Live bits in a validated, single sequential scan. The cursor is after any
+/// marker read by lookahead, even if several MCUs remain before that marker.
+#[derive(Clone, Copy)]
+pub(crate) struct SequentialBits {
+    buffer:      u64,
+    bits_left:   u8,
+    marker:      Option<Marker>,
+    marker_bits: Option<u8>
+}
+
 impl BitStreamHuffman {
+    pub(crate) fn sequential_bits(&self) -> SequentialBits {
+        SequentialBits {
+            buffer:      self.buffer,
+            bits_left:   self.bits_left,
+            marker:      self.marker,
+            marker_bits: self.marker_bits
+        }
+    }
+
+    pub(crate) fn from_sequential_bits(bits: SequentialBits) -> Self {
+        Self {
+            buffer: bits.buffer,
+            aligned_buffer: bits
+                .buffer
+                .checked_shl(64 - u32::from(bits.bits_left))
+                .unwrap_or(0),
+            bits_left: bits.bits_left,
+            marker: bits.marker,
+            marker_bits: bits.marker_bits,
+            strict: true,
+            ..Self::new()
+        }
+    }
+
     fn refill_bytes<T: ZByteReaderTrait>(
-        &mut self, reader: &mut ZReader<T>,
+        &mut self, reader: &mut ZReader<T>
     ) -> Result<bool, DecodeErrors> {
         let mut plain_word = true;
         for i in 0..4 {
@@ -372,6 +403,58 @@ impl BitStreamHuffman {
         }
         self.aligned_buffer = self.buffer << (64 - self.bits_left);
         Ok(true)
+    }
+
+    /// Advance all entropy state, including the DC predictor needed at a
+    /// subsequent column checkpoint, without materializing any coefficients.
+    pub(crate) fn skip_sequential_block<T: ZByteReaderTrait>(
+        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, ac_table: &HuffmanTable,
+        prediction: &mut i32
+    ) -> Result<u16, DecodeErrors> {
+        self.decode_dc(reader, dc_table, prediction)?;
+        // Get fast AC table as a reference before we enter the hot path
+        let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
+
+        let (mut symbol, mut r, mut fast_ac);
+        // Decode AC coefficients
+        let mut pos: usize = 1;
+
+        while pos < 64 {
+            self.refill(reader)?;
+            symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
+            fast_ac = ac_lookup[symbol as usize];
+            symbol = ac_table.lookup[symbol as usize];
+
+            if fast_ac != 0 {
+                //  FAST AC path
+                pos += ((fast_ac >> 4) & 15) as usize; // run
+
+                // nothing is written, but strict mode must reject the same streams
+                self.ac_position(pos)?;
+                self.drop_bits((fast_ac & 15) as u8);
+                pos += 1;
+            } else {
+                decode_huff!(self, symbol, ac_table);
+
+                r = symbol >> 4;
+                symbol &= 15;
+
+                if symbol != 0 {
+                    pos += r as usize;
+                    self.ac_position(pos)?;
+                    // Advance over bits but ignore.
+                    let _ = self.get_bits(symbol as u8);
+
+                    pos += 1;
+                } else if r != 15 {
+                    return Ok(pos as u16);
+                } else {
+                    pos += 16;
+                }
+            }
+        }
+
+        return Ok(64);
     }
 
     /// The zig-zag position of an AC coefficient whose run ended at `pos`. A run past the
@@ -475,32 +558,6 @@ impl BitStreamHuffman {
         }
         // Update DC prediction
         *dc_prediction = dc_prediction.wrapping_add(symbol);
-
-        return Ok(true);
-    }
-
-    /// Like `decode_dc` but we do not need the result of the component, we only want to remove it
-    /// from the bitstream of the MCU.
-    fn discard_dc<T>(
-        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable
-    ) -> Result<bool, DecodeErrors>
-    where
-    T: ZByteReaderTrait
-    {
-        let mut symbol;
-
-        if self.bits_left < 32 {
-            self.refill(reader)?;
-        }
-        // look a head HUFF_LOOKAHEAD bits into the bitstream
-        symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-        symbol = dc_table.lookup[symbol as usize];
-
-        decode_huff!(self, symbol, dc_table);
-
-        if symbol != 0 {
-            let _ = self.get_bits(symbol as u8);
-        }
 
         return Ok(true);
     }
@@ -700,11 +757,8 @@ impl BitStream for BitStreamHuffman {
     #[inline(always)]
     fn save_state(&self) -> HuffmanBitstreamState {
         HuffmanBitstreamState {
-            buffer:         self.buffer,
+            bits:           self.sequential_bits(),
             aligned_buffer: self.aligned_buffer,
-            bits_left:      self.bits_left,
-            marker:         self.marker,
-            marker_bits:    self.marker_bits,
             marker_padding_consumed: self.marker_padding_consumed,
             overread_by:      self.overread_by,
             zeros_past_end:   self.zeros_past_end,
@@ -717,11 +771,11 @@ impl BitStream for BitStreamHuffman {
 
     #[inline(always)]
     fn restore_state(&mut self, state: HuffmanBitstreamState) {
-        self.buffer = state.buffer;
+        self.buffer = state.bits.buffer;
         self.aligned_buffer = state.aligned_buffer;
-        self.bits_left = state.bits_left;
-        self.marker = state.marker;
-        self.marker_bits = state.marker_bits;
+        self.bits_left = state.bits.bits_left;
+        self.marker = state.bits.marker;
+        self.marker_bits = state.bits.marker_bits;
         self.marker_padding_consumed = state.marker_padding_consumed;
         self.overread_by = state.overread_by;
         self.zeros_past_end = state.zeros_past_end;
@@ -907,52 +961,8 @@ impl BitStream for BitStreamHuffman {
     where
         T: ZByteReaderTrait
     {
-        // Get fast AC table as a reference before we enter the hot path
-        let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
+        self.skip_sequential_block(reader, dc_table, ac_table, &mut 0)
 
-        let (mut symbol, mut r, mut fast_ac);
-        // Decode AC coefficients
-        let mut pos: usize = 1;
-
-        // decode DC, dc prediction will contain the value
-        self.discard_dc(reader, dc_table)?;
-
-        while pos < 64 {
-            self.refill(reader)?;
-            symbol = self.peek_bits::<HUFF_LOOKAHEAD>();
-            fast_ac = ac_lookup[symbol as usize];
-            symbol = ac_table.lookup[symbol as usize];
-
-            if fast_ac != 0 {
-                //  FAST AC path
-                pos += ((fast_ac >> 4) & 15) as usize; // run
-
-                // nothing is written, but strict mode must reject the same streams
-                self.ac_position(pos)?;
-                self.drop_bits((fast_ac & 15) as u8);
-                pos += 1;
-            } else {
-                decode_huff!(self, symbol, ac_table);
-
-                r = symbol >> 4;
-                symbol &= 15;
-
-                if symbol != 0 {
-                    pos += r as usize;
-                    self.ac_position(pos)?;
-                    // Advance over bits but ignore.
-                    let _ = self.get_bits(symbol as u8);
-
-                    pos += 1;
-                } else if r != 15 {
-                    return Ok(pos as u16);
-                } else {
-                    pos += 16;
-                }
-            }
-        }
-
-        return Ok(64);
     }
 
     /// Decode a DC block
