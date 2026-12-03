@@ -301,25 +301,32 @@ impl ScaledOutput {
         }
     }
 
+    #[inline]
+    fn plane_mut(&mut self, component: usize) -> Result<&mut ScaledPlane, DecodeErrors> {
+        self.planes
+            .get_mut(component)
+            .ok_or(DecodeErrors::FormatStatic(
+                "invalid scaled output component",
+            ))
+    }
+
+    #[inline]
+    pub(crate) fn dc_sample_mut(
+        &mut self, component: usize, x: usize, y: usize,
+    ) -> Result<Option<&mut i16>, DecodeErrors> {
+        let plane = self.plane_mut(component)?;
+        if plane.block_size != 1 {
+            return Ok(None);
+        }
+        let offset = plane.block_offset(x, y)?;
+        Ok(Some(&mut plane.samples[offset]))
+    }
+
     pub(crate) fn write_block(
         &mut self, component: usize, x: usize, y: usize, coefficients: &[i32; 64]
     ) -> Result<(), DecodeErrors> {
-        let plane = self
-            .planes
-            .get_mut(component)
-            .ok_or(DecodeErrors::FormatStatic(
-                "invalid scaled output component"
-            ))?;
-        let side = plane.block_size;
-        let row = (y * side)
-            .checked_sub(plane.origin)
-            .ok_or(DecodeErrors::FormatStatic(
-                "scaled block precedes current stripe",
-            ))?;
-        if x >= plane.stride / side || row >= plane.samples.len() / plane.stride {
-            return Err(DecodeErrors::FormatStatic("scaled block outside component"));
-        }
-        let offset = row * plane.stride + x * side;
+        let plane = self.plane_mut(component)?;
+        let offset = plane.block_offset(x, y)?;
         // Full-size chroma IDCTs may mutate their input. Keep the entropy
         // decoder's sparse scratch coefficients intact on every backend.
         let mut coefficients = *coefficients;
@@ -367,18 +374,7 @@ impl ScaledOutput {
                 return Err(DecodeErrors::Cancelled);
             }
             for (plane, samples) in self.planes.iter().zip(rows.iter_mut()) {
-                if plane.horizontal_expand == 1 && plane.vertical_expand == 1 {
-                    let left = self.first_pixel.min(plane.width - 1);
-                    let start = plane.row_offset(y) + left;
-                    let width = self.width.min(plane.width - left);
-                    samples[..width].copy_from_slice(&plane.samples[start..start + width]);
-                    let edge = samples[width - 1];
-                    samples[width..self.width].fill(edge);
-                } else {
-                    for (x, sample) in samples[..self.width].iter_mut().enumerate() {
-                        *sample = plane.sample(x + self.first_pixel, y);
-                    }
-                }
+                plane.reconstruct_row(y, self.first_pixel, &mut samples[..self.width]);
                 let edge = samples[self.width - 1];
                 samples[self.width..].fill(edge);
             }
@@ -397,6 +393,22 @@ impl ScaledOutput {
 }
 
 impl ScaledPlane {
+    fn block_offset(&self, x: usize, y: usize) -> Result<usize, DecodeErrors> {
+        let side = self.block_size;
+        let Some(row) = (y * side).checked_sub(self.origin) else {
+            return Err(DecodeErrors::FormatStatic(
+                "scaled block precedes current stripe",
+            ));
+        };
+        let start = row.checked_mul(self.stride);
+        match start {
+            Some(start) if start < self.samples.len() && x < self.stride / side => {
+                Ok(start + x * side)
+            }
+            _ => Err(DecodeErrors::FormatStatic("scaled block outside component")),
+        }
+    }
+
     fn row_offset(&self, y: usize) -> usize {
         let y = y.min(self.height - 1);
         if y >= self.origin {
@@ -407,29 +419,71 @@ impl ScaledPlane {
         }
     }
 
-    fn at(&self, x: usize, y: usize) -> i16 {
-        self.samples[self.row_offset(y) + x.min(self.width - 1)]
+    fn row(&self, y: usize) -> &[i16] {
+        let start = self.row_offset(y);
+        &self.samples[start..start + self.width.min(self.stride)]
     }
 
-    fn sample(&self, x: usize, y: usize) -> i16 {
-        let source_x = x / self.horizontal_expand;
+    fn reconstruct_row(&self, y: usize, first: usize, out: &mut [i16]) {
         let source_y = y / self.vertical_expand;
-        let current = self.at(source_x, source_y);
-        let adjacent_x = if x % 2 == 0 { source_x.saturating_sub(1) } else { source_x + 1 };
-        let adjacent_y = if y % 2 == 0 { source_y.saturating_sub(1) } else { source_y + 1 };
+        let current = self.row(source_y);
+        let last = current.len() - 1;
+        let adjacent =
+            || self.row(if y % 2 == 0 { source_y.saturating_sub(1) } else { source_y + 1 });
         match (self.horizontal_expand, self.vertical_expand) {
             (2, 1) if self.fancy_horizontal => {
-                (3 * current + self.at(adjacent_x, source_y) + if x % 2 == 0 { 1 } else { 2 }) >> 2
-            }
-            (1, 2) if self.fancy => {
-                (3 * current + self.at(source_x, adjacent_y) + if y % 2 == 0 { 1 } else { 2 }) >> 2
+                expand_row_2x::<2>(out, first, last, [1, 2], |x| current[x]);
             }
             (2, 2) if self.fancy_horizontal => {
-                let near = 3 * current + self.at(source_x, adjacent_y);
-                let far = 3 * self.at(adjacent_x, source_y) + self.at(adjacent_x, adjacent_y);
-                (3 * near + far + if x % 2 == 0 { 8 } else { 7 }) >> 4
+                let other = adjacent();
+                expand_row_2x::<4>(out, first, last, [8, 7], |x| 3 * current[x] + other[x]);
             }
-            _ => current
+            (1, 2) if self.fancy => {
+                let other = adjacent();
+                let bias = if y % 2 == 0 { 1 } else { 2 };
+                for (x, pixel) in (first..).zip(out) {
+                    let x = x.min(last);
+                    *pixel = (3 * current[x] + other[x] + bias) >> 2;
+                }
+            }
+            (1, _) => {
+                let start = first.min(last);
+                let width = out.len().min(current.len() - start);
+                out[..width].copy_from_slice(&current[start..start + width]);
+                out[width..].fill(current[last]);
+            }
+            (expand, _) => {
+                for (x, pixel) in (first..).zip(out) {
+                    *pixel = current[(x / expand).min(last)];
+                }
+            }
         }
+    }
+}
+
+// Consecutive source samples share the odd output on the left and the even
+// output on the right. In 4:2:0, sample includes the unrounded vertical blend.
+#[inline]
+fn expand_row_2x<const SHIFT: u32>(
+    mut out: &mut [i16], first: usize, last: usize, [even, odd]: [i16; 2],
+    sample: impl Fn(usize) -> i16,
+) {
+    let mut x = (first / 2).min(last);
+    let mut left = sample(x);
+    if first % 2 == 0 {
+        let previous = sample((first / 2).saturating_sub(1).min(last));
+        out[0] = (3 * left + previous + even) >> SHIFT;
+        out = &mut out[1..];
+    }
+    let mut pairs = out.chunks_exact_mut(2);
+    for pair in &mut pairs {
+        x = (x + 1).min(last);
+        let right = sample(x);
+        pair[0] = (3 * left + right + odd) >> SHIFT;
+        pair[1] = (3 * right + left + even) >> SHIFT;
+        left = right;
+    }
+    if let [pixel] = pairs.into_remainder() {
+        *pixel = (3 * left + sample((x + 1).min(last)) + odd) >> SHIFT;
     }
 }

@@ -430,6 +430,11 @@ fn indexed_metadata_includes_trailer_xmp() {
 
 #[test]
 fn borrowed_poll_shares_the_mcu_interval_and_cancelled_crop_can_retry() {
+    check_borrowed_poll(JpegScale::Half);
+    check_borrowed_poll(JpegScale::Eighth);
+}
+
+fn check_borrowed_poll(scale: JpegScale) {
     use core::cell::Cell;
     use zune_jpeg::errors::DecodeErrors;
 
@@ -440,7 +445,6 @@ fn borrowed_poll_shares_the_mcu_interval_and_cancelled_crop_can_retry() {
         decoder.set_cancel_interval(interval);
         decoder
     };
-    let scale = JpegScale::Half;
     let mut reference = make();
     reference.decode_headers().unwrap();
     let mut expected = vec![0; reference.scaled_output_buffer_size(scale).unwrap()];

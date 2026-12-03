@@ -104,7 +104,12 @@ pub fn idct_scaled_2x2(coefficients: &mut [i32; 64], output: &mut [i16], stride:
 /// Reconstruct the eighth-scale block average without modifying coefficients.
 pub fn idct_scaled_1x1(coefficients: &mut [i32; 64], output: &mut [i16], stride: usize) {
     assert!(stride > 0 && !output.is_empty());
-    output[0] = clamp(wa(wa(coefficients[0], 4) >> 3, 128));
+    output[0] = scaled_dc_sample(coefficients[0]);
+}
+
+#[inline]
+pub(crate) fn scaled_dc_sample(dc: i32) -> i16 {
+    clamp(wa(wa(dc, 4) >> 3, 128))
 }
 
 /// Reconstruct a three-eighths-scale block with native integer rounding.

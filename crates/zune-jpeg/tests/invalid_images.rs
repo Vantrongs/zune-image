@@ -10,7 +10,7 @@ use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::errors::DecodeErrors;
-use zune_jpeg::{JpegDecoder, RawImcuRowStatus, ScanlineReadStatus};
+use zune_jpeg::{JpegDecoder, JpegScale, RawImcuRowStatus, ScanlineReadStatus};
 
 #[test]
 fn eof() {
@@ -884,6 +884,27 @@ fn eoi_offset_of_first_image() {
     }
 }
 
+fn indexed_overview(data: &[u8], scale: JpegScale) -> Result<(), DecodeErrors> {
+    let mut decoder = JpegDecoder::new(ZCursor::new(data));
+    decoder.decode_headers()?;
+    let mut pixels = vec![0; decoder.scaled_output_buffer_size(scale).unwrap()];
+    decoder
+        .into_indexed_with_scaled_output(scale, &mut pixels)?
+        .unwrap();
+    Ok(())
+}
+
+fn check_overview_error(data: &[u8], case: &str) {
+    let full = indexed_overview(data, JpegScale::Full).expect_err(case);
+    let dc = indexed_overview(data, JpegScale::Eighth).expect_err(case);
+    assert_eq!(
+        core::mem::discriminant(&dc),
+        core::mem::discriminant(&full),
+        "{case}"
+    );
+    assert_eq!(dc.to_string(), full.to_string(), "{case}");
+}
+
 #[test]
 fn strict_sequential_symbols_match_with_and_without_coefficients() {
     // All AC codes have length two: 00 = EOB, 01 = ZRL, 10 = the case symbol.
@@ -914,13 +935,104 @@ fn strict_sequential_symbols_match_with_and_without_coefficients() {
         assert_eq!(decode_luma(&data, true).is_ok(), valid, "{name} strict");
         let decoder = || JpegDecoder::new(ZCursor::new(&data));
         assert_eq!(decoder().into_indexed().is_ok(), valid, "{name} validation");
-        assert_eq!(
-            decoder()
-                .into_indexed_with_scaled_output(zune_jpeg::JpegScale::Full, &mut [0; 192])
-                .is_ok(),
-            valid,
-            "{name} overview"
-        );
+        if valid {
+            indexed_overview(&data, JpegScale::Eighth).unwrap();
+            indexed_overview(&data, JpegScale::Full).unwrap();
+        } else {
+            check_overview_error(&data, name);
+        }
+    }
+}
+
+#[test]
+fn dc_only_overview_preserves_entropy_and_marker_errors() {
+    for length in [3, 12] {
+        check_overview_error(&ac_run_past_end(Layout::Baseline, length, 0x91), "AC run");
+    }
+
+    // The marker is read ahead during the first EOB. That code consumes the
+    // last 16 buffered bits, so the second component starts at the marker.
+    let mut data = one_mcu(&[(1, 1); 3], &[&[1, 2, 3]]);
+    let dht = data.windows(2).position(|p| p == [255, 196]).unwrap();
+    data[dht + 5] = 0;
+    data[dht + 9] = 1; // five-bit DC code and eleven magnitude bits
+    data[dht + 21] = 11;
+    let ac = dht + 22;
+    data[ac + 5] = 0;
+    data[ac + 20] = 1; // sixteen-bit EOB
+    let entropy = scan_data(&data)[0].clone();
+    data.splice(entropy, [0, 0, 0, 0, 255, 254, 0, 2]);
+    let error = indexed_overview(&data, JpegScale::Full).unwrap_err();
+    assert!(
+        matches!(&error, DecodeErrors::Format(message) if message == "No more bytes left in stream before marker"),
+        "{error:?}"
+    );
+    check_overview_error(&data, "marker at block start");
+
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let entropy = scan_data(source)[0].clone();
+    let marker = |code| {
+        entropy.start
+            + source[entropy.clone()]
+                .windows(2)
+                .position(|p| p == [255, code])
+                .unwrap()
+    };
+    let mut data = source.to_vec();
+    data[marker(0xd0) + 1] = 0xd1;
+    check_overview_error(&data, "wrong restart");
+    let mut data = source.to_vec();
+    data.insert(marker(0), 255);
+    check_overview_error(&data, "fill before stuffed byte");
+
+    let data = ac_run_past_end(Layout::Baseline, 12, 0x21);
+    let cut = scan_data(&data)[0].start + 2;
+    check_overview_error(&data[..cut], "truncated AC");
+    let mut premature_marker = data[..cut].to_vec();
+    premature_marker.extend([255, 217]);
+    check_overview_error(&premature_marker, "EOI during AC");
+    let mut data = source.to_vec();
+    data.splice(entropy.end..entropy.end, [255, 220, 0, 4, 0, 1]);
+    check_overview_error(&data, "inconsistent DNL");
+}
+
+#[test]
+fn eighth_scale_keeps_ac_in_each_component_with_a_larger_transform() {
+    for sampling in [&[(2, 2), (1, 1), (1, 1)], &[(1, 1), (2, 2), (1, 1)]] {
+        let mut data = one_mcu(sampling, &[&[1, 2, 3]]);
+        let dht = data.windows(2).rposition(|p| p == [255, 196]).unwrap();
+        // AC codes 00 = EOB and 01 = a size-one coefficient at zig-zag 1.
+        data[dht + 3] += 1;
+        data[dht + 5..dht + 7].copy_from_slice(&[0, 2]);
+        data.insert(dht + 22, 1);
+        let mut bits = Bits::new();
+        for &(h, v) in sampling {
+            for _ in 0..h * v {
+                bits.put(0b001100, 6);
+            }
+        }
+        let entropy = scan_data(&data)[0].clone();
+        data.splice(entropy, bits.finish());
+
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr);
+        let make = || JpegDecoder::new_with_options(ZCursor::new(&data), options);
+        let mut reference = [0; 12];
+        make()
+            .decode_scaled_into(JpegScale::Eighth, &mut reference)
+            .unwrap();
+        let mut packed = [0; 12];
+        make()
+            .into_indexed_with_scaled_output(JpegScale::Eighth, &mut packed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(packed, reference);
+        for (c, factors) in sampling.iter().enumerate() {
+            assert_eq!(
+                packed[c] == packed[c + 3],
+                *factors == (2, 2),
+                "{sampling:?}, {c}"
+            );
+        }
     }
 }
 

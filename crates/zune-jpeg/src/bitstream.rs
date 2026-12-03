@@ -464,6 +464,24 @@ impl BitStreamHuffman {
     }
 
     #[inline]
+    fn check_block_start(&self) -> Result<(), DecodeErrors> {
+        if self.bits_left == 0 && self.marker.is_some() {
+            return Err(DecodeErrors::Format(
+                "No more bytes left in stream before marker".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_dc_only_block<T: ZByteReaderTrait>(
+        &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, ac_table: &HuffmanTable,
+        prediction: &mut i32,
+    ) -> Result<u16, DecodeErrors> {
+        self.check_block_start()?;
+        self.skip_sequential_block(reader, dc_table, ac_table, prediction)
+    }
+
+    #[inline]
     fn check_sequential_ac(&self, rs: i32, pos: usize) -> Result<(), DecodeErrors> {
         if self.strict {
             match (rs >> 4, rs & 15) {
@@ -933,11 +951,7 @@ impl BitStream for BitStreamHuffman {
         let (mut symbol, mut r, mut fast_ac);
         // Decode AC coefficients
         let mut pos: usize = 1;
-        if  self.bits_left < 1 && self.marker.is_some() {
-            return Err(DecodeErrors::Format(
-                "No more bytes left in stream before marker".to_string()
-            ));
-        }
+        self.check_block_start()?;
         // decode DC, dc prediction will contain the value
         self.decode_dc::<_, true>(reader, dc_table, dc_prediction)?;
 

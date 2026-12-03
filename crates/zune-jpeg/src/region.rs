@@ -11,6 +11,7 @@ use zune_core::colorspace::ColorSpace;
 use crate::bitstream::{BitStream, BitStreamHuffman, SequentialBits};
 use crate::decoder::MAX_COMPONENTS;
 use crate::errors::DecodeErrors;
+use crate::idct::scalar::scaled_dc_sample;
 use crate::misc::{setup_component_params, SOFMarkers};
 use crate::scaled::{component_block_size, ScaledOutput};
 use crate::{JpegDecoder, JpegScale};
@@ -269,12 +270,21 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 c.dc_huff_table,
                 c.ac_huff_table,
             )?;
+            let Some((ref mut target, col, row)) = output else {
+                for _ in 0..c.vertical_sample * c.horizontal_sample {
+                    stream.skip_sequential_block(&mut self.stream, dc, ac, &mut c.dc_pred)?;
+                }
+                continue;
+            };
             for dy in 0..c.vertical_sample {
                 for dx in 0..c.horizontal_sample {
-                    let Some((ref mut target, col, row)) = output else {
-                        stream.skip_sequential_block(&mut self.stream, dc, ac, &mut c.dc_pred)?;
+                    let x = col * c.horizontal_sample + dx;
+                    let y = row * c.vertical_sample + dy;
+                    if let Some(sample) = target.dc_sample_mut(k, x, y)? {
+                        stream.decode_dc_only_block(&mut self.stream, dc, ac, &mut c.dc_pred)?;
+                        *sample = scaled_dc_sample(c.dc_pred.wrapping_mul(c.quantization_table[0]));
                         continue;
-                    };
+                    }
                     let mut block = [0; 64];
                     stream.decode_mcu_block(
                         &mut self.stream,
@@ -285,12 +295,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         &mut c.dc_pred,
                         &mut c.dc_diff,
                     )?;
-                    target.write_block(
-                        k,
-                        col * c.horizontal_sample + dx,
-                        row * c.vertical_sample + dy,
-                        &block,
-                    )?;
+                    target.write_block(k, x, y, &block)?;
                 }
             }
         }
