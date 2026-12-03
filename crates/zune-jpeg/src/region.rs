@@ -13,13 +13,40 @@ use crate::misc::{setup_component_params, SOFMarkers};
 use crate::scaled::{component_block_size, ScaledOutput};
 use crate::{JpegDecoder, JpegScale};
 
-/// Maximum distance between entropy checkpoints in a row without restart markers.
-const COLUMN_INTERVAL: usize = 32;
+const MIN_COLUMN_INTERVAL: usize = 32;
+const MAX_SPARSE_BYTES: usize = 2 * 1024 * 1024;
 
 struct Checkpoint {
     position: usize,
     bits: SequentialBits,
-    predictions: [i32; MAX_COMPONENTS],
+}
+
+struct SparseIndex {
+    column_interval: usize,
+    entries: Vec<Checkpoint>,
+    // Store one predictor per actual component without padding each checkpoint.
+    predictions: Vec<i32>,
+}
+
+impl SparseIndex {
+    fn new(columns: usize, rows: usize, components: usize) -> Self {
+        let checkpoint_bytes = size_of::<Checkpoint>() + components * size_of::<i32>();
+        // At most 8192 coded rows fit the JPEG height field, so each row fits
+        // at least one checkpoint even at the largest supported component count.
+        let per_row = MAX_SPARSE_BYTES / checkpoint_bytes / rows;
+        let column_interval = columns.div_ceil(per_row).max(MIN_COLUMN_INTERVAL);
+        let count = rows * columns.div_ceil(column_interval);
+        Self {
+            column_interval,
+            entries: Vec::with_capacity(count),
+            predictions: Vec::with_capacity(count * components),
+        }
+    }
+
+    fn allocation_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Checkpoint>()
+            + self.predictions.capacity() * size_of::<i32>()
+    }
 }
 
 enum Offsets {
@@ -53,7 +80,7 @@ impl Offsets {
 
 enum Index {
     Restarts(Offsets),
-    Sparse(Vec<Checkpoint>),
+    Sparse(SparseIndex),
 }
 
 /// A seek index and its source. The encoded bytes must stay unchanged for its lifetime.
@@ -72,14 +99,30 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Restart-coded scans store the byte position after each restart marker and
     /// at scan start. A row seeks at most one interval minus one MCU before the
     /// reconstruction window. Other scans save the bit cursor and DC predictors
-    /// every 32 columns of each coded MCU row. Neither path performs IDCT while
-    /// indexing.
+    /// every 32 columns of each coded MCU row, increasing that interval when
+    /// necessary to keep the sparse index within 2 MiB. This pass skips IDCT.
     ///
     /// Returns `Ok(None)` for unsupported layouts, including progressive,
     /// multi-scan, arithmetic, deferred-height, and color sampling factors above 2.
     /// Header errors propagate. Pass a borrowed reader
     /// if the caller needs to reopen it for sequential decoding in that case.
-    pub fn into_indexed(mut self) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
+    pub fn into_indexed(self) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
+        self.build_index(None)
+    }
+
+    /// Build the same validated index as [`Self::into_indexed`] and write a
+    /// complete packed frame at `scale` during that single entropy pass.
+    /// Size `out` with [`Self::scaled_output_buffer_size`] after reading headers.
+    /// Extra bytes stay untouched. On error, discard any partially written frame.
+    pub fn into_indexed_with_scaled_output(
+        self, scale: JpegScale, out: &mut [u8],
+    ) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
+        self.build_index(Some((scale, out)))
+    }
+
+    fn build_index(
+        mut self, overview: Option<(JpegScale, &mut [u8])>,
+    ) -> Result<Option<IndexedJpeg<T>>, DecodeErrors> {
         self.options = self.options.set_strict_mode(true);
         self.decode_headers()?;
         if self.info.sof != SOFMarkers::BaselineDct || self.scan_starts_with_unknown_height() {
@@ -108,7 +151,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         self.check_tables::<BitStreamHuffman>()?;
         let index = if self.restart_interval == 0 {
-            Index::Sparse(Vec::new())
+            Index::Sparse(SparseIndex::new(
+                self.mcu_x,
+                self.mcu_y,
+                self.components.len(),
+            ))
         } else {
             Index::Restarts(Offsets::Small(Vec::new()))
         };
@@ -116,7 +163,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             decoder: self,
             index,
         };
-        indexed.validate()?;
+        indexed.validate(overview)?;
         Ok(Some(indexed))
     }
 
@@ -164,8 +211,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         if self.restart_interval != 0 {
             self.todo -= 1;
             if self.todo == 0
-                && !self.consume_due_restart(stream, ordinal + 1)?
                 && ordinal + 1 < self.mcu_x * self.mcu_y
+                && !self.consume_due_restart(stream, ordinal + 1)?
             {
                 return Err(DecodeErrors::FormatStatic(
                     "Missing indexed JPEG restart marker",
@@ -177,40 +224,73 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 }
 
 impl<T: ZByteReaderTrait> IndexedJpeg<T> {
-    fn validate(&mut self) -> Result<(), DecodeErrors> {
+    fn validate(&mut self, overview: Option<(JpegScale, &mut [u8])>) -> Result<(), DecodeErrors> {
         let d = &mut self.decoder;
         let mut stream = BitStreamHuffman::new();
         stream.set_strict(true);
-        let mut cancel = d.cancel_debounced(d.mcu_x);
-        for row in 0..d.mcu_y {
-            if cancel.is_cancelled() {
-                return Err(DecodeErrors::Cancelled);
+        let mut overview = if let Some((scale, out)) = overview {
+            let size = d
+                .scaled_output_buffer_size(scale)
+                .filter(|n| *n != 0)
+                .ok_or(Self::SIZE_ERROR)?;
+            if out.len() < size {
+                return Err(DecodeErrors::TooSmallOutput(size, out.len()));
             }
+            let (_, height) = d.scaled_dimensions(scale).unwrap();
+            Some((
+                ScaledOutput::new(d, scale, true)?,
+                out,
+                height,
+                size / height,
+            ))
+        } else {
+            None
+        };
+        let mut next_row = 0;
+        let mut cancel = d.cancel_debounced(1);
+        for row in 0..d.mcu_y {
+            if let Some((target, ..)) = &mut overview {
+                target.select_stripe(row, false);
+            }
+            let mut next_checkpoint = 0;
             for col in 0..d.mcu_x {
+                if cancel.is_cancelled() {
+                    return Err(DecodeErrors::Cancelled);
+                }
                 let ordinal = row * d.mcu_x + col;
                 match &mut self.index {
                     Index::Restarts(offsets) if d.todo == d.restart_interval => {
                         offsets.push(d.stream_position()?);
                     }
-                    Index::Sparse(entries) if col % COLUMN_INTERVAL == 0 => {
-                        entries.push(Checkpoint {
+                    Index::Sparse(s) if col == next_checkpoint => {
+                        next_checkpoint += s.column_interval;
+                        s.entries.push(Checkpoint {
                             position: d.stream_position()?,
                             bits: stream.sequential_bits(),
-                            predictions: core::array::from_fn(|i| {
-                                d.components.get(i).map_or(0, |c| c.dc_pred)
-                            }),
                         });
+                        s.predictions.extend(d.components.iter().map(|c| c.dc_pred));
                     }
                     _ => {}
                 }
-                d.indexed_mcu(&mut stream, ordinal, None)?;
+                let output = overview.as_mut().map(|(target, ..)| (target, col, row));
+                d.indexed_mcu(&mut stream, ordinal, output)?;
+            }
+            if let Some((target, out, height, stride)) = &mut overview {
+                let ready = target.ready_rows(*height);
+                target.pack(
+                    d,
+                    &mut out[next_row * *stride..ready * *stride],
+                    next_row,
+                    *stride,
+                )?;
+                next_row = ready;
             }
         }
         d.finish_indexed_scan(&mut stream)?;
         match &mut self.index {
             Index::Restarts(Offsets::Small(v)) => v.shrink_to_fit(),
             Index::Restarts(Offsets::Large(v)) => v.shrink_to_fit(),
-            Index::Sparse(v) => v.shrink_to_fit(),
+            Index::Sparse(_) => {}
         }
         Ok(())
     }
@@ -221,7 +301,7 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
         match &self.index {
             Index::Restarts(Offsets::Small(v)) => v.capacity() * size_of::<u32>(),
             Index::Restarts(Offsets::Large(v)) => v.capacity() * size_of::<usize>(),
-            Index::Sparse(v) => v.capacity() * size_of::<Checkpoint>(),
+            Index::Sparse(s) => s.allocation_bytes(),
         }
     }
 
@@ -272,17 +352,19 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
                 (
                     group * interval,
                     offsets.get(group),
-                    [0; MAX_COMPONENTS],
+                    &[0; MAX_COMPONENTS][..],
                     stream,
                 )
             }
-            Index::Sparse(entries) => {
-                let group = col / COLUMN_INTERVAL;
-                let entry = &entries[row * d.mcu_x.div_ceil(COLUMN_INTERVAL) + group];
+            Index::Sparse(s) => {
+                let group = col / s.column_interval;
+                let i = row * d.mcu_x.div_ceil(s.column_interval) + group;
+                let entry = &s.entries[i];
+                let components = d.components.len();
                 (
-                    row * d.mcu_x + group * COLUMN_INTERVAL,
+                    row * d.mcu_x + group * s.column_interval,
                     entry.position,
-                    entry.predictions,
+                    &s.predictions[i * components..(i + 1) * components],
                     BitStreamHuffman::from_sequential_bits(entry.bits),
                 )
             }
@@ -296,7 +378,7 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
         }
         d.todo = d.restart_interval;
         d.stream.set_position(pos)?;
-        for (c, pred) in d.components.iter_mut().zip(predictions) {
+        for (c, &pred) in d.components.iter_mut().zip(predictions) {
             c.dc_pred = pred;
         }
         Ok((start, stream))
@@ -368,22 +450,20 @@ impl<T: ZByteReaderTrait> IndexedJpeg<T> {
         let mut next = rows.start;
         let mut visited = 0;
         let mut continuation = None;
+        let mut cancel = d.cancel_debounced(1);
         for row in yc {
-            self.decoder.check_cancelled()?;
             target.select_stripe(row, false);
             let (start, mut stream) = self.seek(row, xc.start, continuation)?;
             let d = &mut self.decoder;
             let base = row * d.mcu_x;
             let first = base + xc.start;
-            for ordinal in start..first {
-                d.indexed_mcu(&mut stream, ordinal, None)?;
-            }
-            for x in xc.clone() {
-                d.indexed_mcu(
-                    &mut stream,
-                    base + x,
-                    Some((&mut target, x - xc.start, row)),
-                )?;
+            for ordinal in start..base + xc.end {
+                if cancel.is_cancelled() {
+                    return Err(DecodeErrors::Cancelled);
+                }
+                let output =
+                    if ordinal >= first { Some((&mut target, ordinal - first, row)) } else { None };
+                d.indexed_mcu(&mut stream, ordinal, output)?;
             }
             visited += base + xc.end - start;
             continuation = Some((base + xc.end, stream));
@@ -417,4 +497,17 @@ fn restart_offsets_widen_at_the_first_unrepresentable_position() {
         [offsets.get(0), offsets.get(1), offsets.get(2)],
         [17, last, last + 128]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_layout_bounds_heap_allocation() {
+    for components in 1..=4 {
+        for (width, height) in [(19_866usize, 28_087usize), (65_535, 65_535)] {
+            let layout = SparseIndex::new(width.div_ceil(8), height.div_ceil(8), components);
+            assert!(layout.allocation_bytes() <= MAX_SPARSE_BYTES);
+        }
+    }
+    let montazhnikov = SparseIndex::new(8185usize.div_ceil(8), 13_780usize.div_ceil(8), 3);
+    assert_eq!(montazhnikov.column_interval, 32);
 }

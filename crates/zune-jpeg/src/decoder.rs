@@ -3111,9 +3111,9 @@ where
     ///
     /// Smaller values poll more often — more responsive cancellation for a
     /// marginally higher polling cost — while larger values poll less often.
-    /// The decoder rounds the interval down to whole MCU rows, so the finest
-    /// effective granularity is one poll per MCU row; `1` selects it. Zero is
-    /// treated as one.
+    /// Row-based decoders round the interval down to whole MCU rows. Indexed
+    /// validation and region decoding count individual MCUs, including seek
+    /// prefixes. Zero is treated as one.
     pub fn set_cancel_interval(&mut self, mcus: usize) {
         self.poll_interval = mcus.max(1);
     }

@@ -368,6 +368,7 @@ impl BitStreamHuffman {
             self.zeros_past_end += 8 * usize::from(past_end);
 
             if byte == 0xff {
+                let mut fill = false;
                 let code = loop {
                     // A missing stuffing byte cannot establish whether the FF is
                     // data or a marker. Retrying must not publish that MCU.
@@ -377,6 +378,7 @@ impl BitStreamHuffman {
                     if next != 0xff {
                         break next;
                     }
+                    fill = true;
                 };
                 if code != 0 {
                     self.marker = Marker::from_u8(code);
@@ -396,6 +398,9 @@ impl BitStreamHuffman {
                     }
                     return Ok(false);
                 }
+                if fill && self.strict && !self.stuffed_past_end {
+                    return Err(DecodeErrors::FormatStatic("Marker fill before stuffed entropy byte"));
+                }
                 self.overread_by += usize::from(reader.eof()?);
             }
             self.buffer = (self.buffer << 8) | u64::from(byte);
@@ -411,7 +416,7 @@ impl BitStreamHuffman {
         &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, ac_table: &HuffmanTable,
         prediction: &mut i32
     ) -> Result<u16, DecodeErrors> {
-        self.decode_dc(reader, dc_table, prediction)?;
+        self.decode_dc::<_, true>(reader, dc_table, prediction)?;
         // Get fast AC table as a reference before we enter the hot path
         let ac_lookup = ac_table.ac_lookup.as_ref().unwrap();
 
@@ -436,6 +441,7 @@ impl BitStreamHuffman {
             } else {
                 decode_huff!(self, symbol, ac_table);
 
+                self.check_sequential_ac(symbol, pos)?;
                 r = symbol >> 4;
                 symbol &= 15;
 
@@ -455,6 +461,29 @@ impl BitStreamHuffman {
         }
 
         return Ok(64);
+    }
+
+    #[inline]
+    fn check_sequential_ac(&self, rs: i32, pos: usize) -> Result<(), DecodeErrors> {
+        if self.strict {
+            match (rs >> 4, rs & 15) {
+                (15, 0) if pos + 16 > 64 => {
+                    return Err(DecodeErrors::FormatStatic(
+                        "Zero run past the end of the block"
+                    ));
+                }
+                (1..=14, 0) => {
+                    return Err(DecodeErrors::FormatStatic("Reserved sequential AC symbol"));
+                }
+                (_, 11..=15) => {
+                    return Err(DecodeErrors::FormatStatic(
+                        "Invalid 8-bit sequential AC category"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The zig-zag position of an AC coefficient whose run ended at `pos`. A run past the
@@ -535,11 +564,11 @@ impl BitStreamHuffman {
         clippy::unwrap_used
     )]
     #[inline(always)]
-    fn decode_dc<T>(
+    fn decode_dc<T, const SEQUENTIAL: bool>(
         &mut self, reader: &mut ZReader<T>, dc_table: &HuffmanTable, dc_prediction: &mut i32
     ) -> Result<bool, DecodeErrors>
     where
-    T: ZByteReaderTrait
+        T: ZByteReaderTrait
     {
         let (mut symbol, r);
 
@@ -552,6 +581,11 @@ impl BitStreamHuffman {
 
         decode_huff!(self, symbol, dc_table);
 
+        if SEQUENTIAL && self.strict && symbol > 11 {
+            return Err(DecodeErrors::FormatStatic(
+                "Invalid 8-bit sequential DC category"
+            ));
+        }
         if symbol != 0 {
             r = self.get_bits(symbol as u8);
             symbol = huff_extend(r, symbol);
@@ -905,7 +939,7 @@ impl BitStream for BitStreamHuffman {
             ));
         }
         // decode DC, dc prediction will contain the value
-        self.decode_dc(reader, dc_table, dc_prediction)?;
+        self.decode_dc::<_, true>(reader, dc_table, dc_prediction)?;
 
         // set dc to be the dc prediction.
         block[0] = dc_prediction.wrapping_mul(qt_table[0]);
@@ -927,6 +961,7 @@ impl BitStream for BitStreamHuffman {
             } else {
                 decode_huff!(self, symbol, ac_table);
 
+                self.check_sequential_ac(symbol, pos)?;
                 r = symbol >> 4;
                 symbol &= 15;
 
@@ -975,7 +1010,7 @@ impl BitStream for BitStreamHuffman {
     where
         T: ZByteReaderTrait
     {
-        self.decode_dc(reader, dc_table, dc_prediction)?;
+        self.decode_dc::<_, false>(reader, dc_table, dc_prediction)?;
         *block = (*dc_prediction as i16).wrapping_mul(self.successive_low_mask);
         return Ok(());
     }

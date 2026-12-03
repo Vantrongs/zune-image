@@ -396,3 +396,142 @@ fn buffered_file_style_seeks_preserve_marker_lookahead() {
         }
     }
 }
+
+#[test]
+fn exact_restart_interval_ends_with_eoi() {
+    // The first complete restart interval is itself a seven-block grayscale scan.
+    let mut image = include_bytes!("images/region-gray-dri7.jpg").to_vec();
+    let sof = image.windows(2).position(|p| p == [255, 192]).unwrap();
+    image[sof + 5..sof + 9].copy_from_slice(&[0, 8, 0, 56]);
+    let first_restart = image.windows(2).position(|p| p == [255, 208]).unwrap();
+    image.truncate(first_restart);
+    image.extend([255, 217]);
+    let index = JpegDecoder::new(ZCursor::new(&image))
+        .into_indexed()
+        .unwrap()
+        .unwrap();
+    assert_eq!(index.mcu_dimensions(), (7, 1));
+    image.splice(first_restart..first_restart, [255, 208]);
+    assert!(JpegDecoder::new(ZCursor::new(&image))
+        .into_indexed()
+        .is_err());
+}
+
+#[test]
+fn entropy_stuffing_and_marker_fill_are_distinct() {
+    use zune_core::options::DecoderOptions;
+
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    let sos = source.windows(2).position(|p| p == [255, 218]).unwrap();
+    let data = sos + 2 + usize::from(u16::from_be_bytes([source[sos + 2], source[sos + 3]]));
+    for (code, valid) in [(0, false), (208, true), (217, true)] {
+        let marker = data
+            + source[data..]
+                .windows(2)
+                .position(|p| p == [255, code])
+                .unwrap();
+        let mut image = source.to_vec();
+        image.splice(marker..marker, [255, 255]);
+        let make = |strict| {
+            JpegDecoder::new_with_options(
+                ZCursor::new(&image),
+                DecoderOptions::default().set_strict_mode(strict),
+            )
+        };
+        assert_eq!(
+            make(false).decode().unwrap(),
+            JpegDecoder::new(ZCursor::new(source)).decode().unwrap()
+        );
+        assert_eq!(make(true).decode().is_ok(), valid);
+        assert_eq!(make(false).into_indexed().is_ok(), valid);
+    }
+}
+
+#[test]
+fn trailer_metadata_cannot_precede_dnl() {
+    let source = include_bytes!("images/region-gray-dri7.jpg");
+    for marker in [254, 239] {
+        let mut image = source.to_vec();
+        let eoi = image.len() - 2;
+        image.splice(eoi..eoi, [255, marker, 0, 3, 42, 255, 220, 0, 4, 1, 11]);
+        let strict = zune_core::options::DecoderOptions::default().set_strict_mode(true);
+        let make = || JpegDecoder::new_with_options(ZCursor::new(&image), strict);
+        assert!(make().into_indexed().is_err());
+        assert!(make().decode().is_err());
+        let mut decoder = make();
+        let mut scanlines = decoder.scanline_output_complete();
+        assert!(scanlines.start().and_then(|_| scanlines.finish()).is_err());
+    }
+}
+
+#[test]
+fn overview_and_immediate_random_access_match_sequential() {
+    for &(name, source, _) in CASES {
+        let make = || JpegDecoder::new(ZCursor::new(source));
+        let mut reference = make();
+        reference.decode_headers().unwrap();
+        for scale in SCALES.into_iter().chain([
+            JpegScale::ThreeEighths,
+            JpegScale::FiveEighths,
+            JpegScale::ThreeQuarters,
+            JpegScale::SevenEighths,
+        ]) {
+            let len = reference.scaled_output_buffer_size(scale).unwrap();
+            let mut frame = vec![0; len];
+            reference.decode_scaled_into(scale, &mut frame).unwrap();
+            let mut out = vec![0x5a; len + 1];
+            let mut index = make()
+                .into_indexed_with_scaled_output(scale, &mut out)
+                .unwrap()
+                .unwrap();
+            assert_eq!(out[len], 0x5a);
+            assert_eq!(&out[..len], frame, "{name} {scale:?}");
+            let (w, h) = index.dimensions(scale);
+            compare(&mut index, &frame, scale, w / 2..w, h / 3..h);
+        }
+    }
+
+    let mut out = [91; 2];
+    let decoder = JpegDecoder::new(ZCursor::new(CASES[0].1));
+    assert!(matches!(
+        decoder.into_indexed_with_scaled_output(JpegScale::Full, &mut out),
+        Err(zune_jpeg::errors::DecodeErrors::TooSmallOutput(_, 2))
+    ));
+    let progressive = include_bytes!("images/progressive-ycck.jpg");
+    assert!(JpegDecoder::new(ZCursor::new(progressive))
+        .into_indexed_with_scaled_output(JpegScale::Full, &mut out)
+        .unwrap()
+        .is_none());
+    assert_eq!(out, [91; 2]);
+}
+
+#[test]
+fn one_row_crops_can_cancel_inside_prefix_or_visible_mcus_and_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use zune_jpeg::errors::DecodeErrors;
+
+    let mut image = include_bytes!("images/region-420.jpg").to_vec();
+    let sos = image.windows(2).position(|p| p == [255, 218]).unwrap();
+    image.splice(sos..sos, [255, 221, 0, 4, 255, 255]);
+    let scale = JpegScale::Eighth;
+    let mut reference = JpegDecoder::new(ZCursor::new(&image));
+    reference.decode_headers().unwrap();
+    let mut frame = vec![0; reference.scaled_output_buffer_size(scale).unwrap()];
+    reference.decode_scaled_into(scale, &mut frame).unwrap();
+    let polls = Arc::new(AtomicUsize::new(2));
+    let observed = polls.clone();
+    let mut decoder = JpegDecoder::new(ZCursor::new(image.as_slice()));
+    decoder.set_cancel(move || observed.fetch_add(1, Ordering::Relaxed) == 1);
+    decoder.set_cancel_interval(8);
+    let mut index = decoder.into_indexed().unwrap().unwrap();
+    let (w, _) = index.dimensions(scale);
+    for x in [w - 1..w, 0..w] {
+        polls.store(0, Ordering::Relaxed);
+        assert!(matches!(
+            index.decode_region_into(scale, x.clone(), 0..1, &mut vec![0; x.len() * 3]),
+            Err(DecodeErrors::Cancelled)
+        ));
+        compare(&mut index, &frame, scale, x, 0..1);
+    }
+}

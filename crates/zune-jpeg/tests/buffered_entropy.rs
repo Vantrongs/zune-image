@@ -298,3 +298,25 @@ fn indexed_unbuffered_short_reads_split_marker_pairs() {
         indexed_pixels(&mut strict(source), &expected);
     }
 }
+
+#[test]
+fn overview_and_index_read_entropy_once() {
+    for data in [
+        include_bytes!("images/region-gray-dri7.jpg").as_slice(),
+        include_bytes!("images/region-420.jpg").as_slice()
+    ] {
+        let scale = zune_jpeg::JpegScale::Eighth;
+        let mut reader = buffered(data, 64, 0);
+        let mut decoder = strict(&mut reader);
+        decoder.decode_headers().unwrap();
+        let mut pixels = vec![0; decoder.scaled_output_buffer_size(scale).unwrap()];
+        let index = decoder
+            .into_indexed_with_scaled_output(scale, &mut pixels)
+            .unwrap()
+            .unwrap();
+        assert_eq!(index.eoi_offset(), data.len());
+        drop(index);
+        // Preparing the scan may discard the rest of the header's final buffer.
+        assert!(reader.get_ref().bytes_read <= data.len() + reader.capacity());
+    }
+}

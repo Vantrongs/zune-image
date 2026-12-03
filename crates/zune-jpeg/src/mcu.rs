@@ -1517,7 +1517,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// * `Err(_)` - Error (too many markers, unexpected marker in strict mode, an SOS
     ///   after a complete scan in strict mode, etc.)
     fn advance_to_next_sos<B: BitStream>(
-        &mut self, first_marker: Marker, stream: &mut B, final_scan: bool,
+        &mut self, first_marker: Marker, stream: &mut B, final_scan: bool
     ) -> Result<InterScanEnd, DecodeErrors> {
         // Limit iterations to prevent DoS from malicious files.
 
@@ -1610,6 +1610,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     *stream.seen_eoi() = true;
                     trace!("Found EOI marker");
                     return Ok(InterScanEnd::Eoi);
+                }
+                Marker::DNL if final_scan && self.options.strict_mode() => {
+                    return Err(DecodeErrors::FormatStatic("DNL must immediately follow the first scan"));
                 }
                 Marker::DAC
                 | Marker::DHT

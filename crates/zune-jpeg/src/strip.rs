@@ -186,7 +186,7 @@ impl StripDecoder {
     }
 
     pub(crate) fn index_remaining<T: ZByteReaderTrait>(
-        &mut self, decoder: &mut JpegDecoder<T>, allow_truncated: bool,
+        &mut self, decoder: &mut JpegDecoder<T>, allow_truncated: bool
     ) -> Result<(), DecodeErrors> {
         decoder.stream.set_position(self.resume)?;
         loop {
@@ -258,6 +258,9 @@ impl StripDecoder {
                     }
                     self.terminated = true;
                     break;
+                }
+                Marker::DNL if final_scan && decoder.options.strict_mode() => {
+                    return Err(DecodeErrors::FormatStatic("Unexpected DNL after completed scan"));
                 }
                 Marker::DNL | Marker::DQT | Marker::DRI | Marker::DAC | Marker::COM | Marker::APP(_) => {
                     decoder.parse_marker_inner(marker)

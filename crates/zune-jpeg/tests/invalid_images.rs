@@ -883,3 +883,43 @@ fn eoi_offset_of_first_image() {
         }
     }
 }
+
+#[test]
+fn strict_sequential_symbols_match_with_and_without_coefficients() {
+    // All AC codes have length two: 00 = EOB, 01 = ZRL, 10 = the case symbol.
+    // Two ZRLs and a run of 14 with +1 leave exactly 16 slots for the last ZRL.
+    for (name, dc, symbol, ac, len, valid) in [
+        ("ZRL through 63", 0, 0xe1, 0b1011_0101, 9, true),
+        ("ZRL through 64", 0, 0xe1, 0b01_01_01_01, 8, false),
+        ("reserved EOB", 0, 0x10, 0b10, 2, false),
+        ("DC category 11", 11, 0xe1, 0b00, 2, true),
+        ("DC category 12", 12, 0xe1, 0b00, 2, false),
+        ("AC category 10", 0, 0x0a, 0b101 << 11, 14, true),
+        ("AC category 11", 0, 0x0b, 0b101 << 12, 15, false)
+    ] {
+        let mut data = one_mcu(&[(1, 1)], &[&[1]]);
+        let dht = data.windows(2).position(|p| p == [255, 196]).unwrap();
+        data[dht + 21] = dc;
+        let ac_dht = dht + 22;
+        data[ac_dht + 3] += 2;
+        data[ac_dht + 5..ac_dht + 7].copy_from_slice(&[0, 3]);
+        data.splice(ac_dht + 22..ac_dht + 22, [0xf0, symbol]);
+        let mut bits = Bits::new();
+        bits.put(0, 1);
+        bits.put(0, dc);
+        bits.put(ac, len);
+        let last = data.len() - 3;
+        data.splice(last..last + 1, bits.finish());
+        assert!(decode_luma(&data, false).is_ok(), "{name} lenient");
+        assert_eq!(decode_luma(&data, true).is_ok(), valid, "{name} strict");
+        let decoder = || JpegDecoder::new(ZCursor::new(&data));
+        assert_eq!(decoder().into_indexed().is_ok(), valid, "{name} validation");
+        assert_eq!(
+            decoder()
+                .into_indexed_with_scaled_output(zune_jpeg::JpegScale::Full, &mut [0; 192])
+                .is_ok(),
+            valid,
+            "{name} overview"
+        );
+    }
+}
