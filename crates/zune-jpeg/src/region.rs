@@ -624,11 +624,31 @@ macro_rules! region_methods {
         /// visited. Publish stripes only on success. A callback error stops the read.
         pub fn decode_mcu_region_stripes(
             &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>,
+            emit: impl FnMut(usize, &[u8]) -> Result<(), DecodeErrors>,
+        ) -> Result<usize, DecodeErrors> {
+            self.mcu_region_stripes(scale, columns, rows, None, emit)
+        }
+
+        /// Like [`Self::decode_mcu_region_stripes`] with a borrowed cancellation
+        /// check polled at the configured MCU interval, including during seek prefixes.
+        pub fn decode_mcu_region_stripes_with_poll<F>(
+            &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>,
+            cancelled: &dyn Fn() -> bool, emit: F,
+        ) -> Result<usize, DecodeErrors>
+        where
+            F: FnMut(usize, &[u8]) -> Result<(), DecodeErrors>,
+        {
+            self.mcu_region_stripes(scale, columns, rows, Some(cancelled), emit)
+        }
+
+        fn mcu_region_stripes(
+            &mut self, scale: JpegScale, columns: Range<usize>, rows: Range<usize>,
+            poll: Option<&dyn Fn() -> bool>,
             mut emit: impl FnMut(usize, &[u8]) -> Result<(), DecodeErrors>,
         ) -> Result<usize, DecodeErrors> {
             let (x, y) = self.mcu_pixels(scale, columns, rows)?;
             self.0
-                .decode_region(scale, x, y, &mut StripeSink::callback(&mut emit), None)
+                .decode_region(scale, x, y, &mut StripeSink::callback(&mut emit), poll)
         }
 
         fn mcu_pixels(

@@ -896,6 +896,98 @@ fn restart_structure_is_checked_now_and_whole_interval_entropy_on_visit() {
 }
 
 #[test]
+fn borrowed_stripe_poll_cancels_indexed_seek_prefix() {
+    use core::cell::Cell;
+    use zune_jpeg::errors::DecodeErrors;
+
+    let source = include_bytes!("images/region-444_65x67.jpg");
+    let scale = JpegScale::Eighth;
+    let mut decoder = JpegDecoder::new(ZCursor::new(source));
+    decoder.set_cancel_interval(2);
+    let mut reader = decoder.into_indexed().unwrap().unwrap();
+    let (nx, ny) = reader.mcu_dimensions();
+    let polls = Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        polls.get() == 2
+    };
+    assert!(matches!(
+        reader.decode_mcu_region_stripes_with_poll(
+            scale,
+            nx - 1..nx,
+            ny - 1..ny,
+            &cancel,
+            |_, _| { panic!("cancelled prefix reached the requested stripe") }
+        ),
+        Err(DecodeErrors::Cancelled)
+    ));
+
+    let mut pixels = Vec::new();
+    reader
+        .decode_mcu_region_stripes_with_poll(
+            scale,
+            nx - 1..nx,
+            ny - 1..ny,
+            &|| false,
+            |y, stripe| {
+                assert_eq!(y, ny - 1);
+                pixels.extend_from_slice(stripe);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let mut expected = vec![0; nx * ny * 3];
+    JpegDecoder::new(ZCursor::new(source))
+        .decode_scaled_into(scale, &mut expected)
+        .unwrap();
+    assert_eq!(pixels, expected[expected.len() - 3..]);
+}
+
+#[test]
+fn borrowed_stripe_poll_resumes_lazy_prefix_from_a_checkpoint() {
+    use core::cell::Cell;
+    use zune_jpeg::errors::DecodeErrors;
+
+    let source = include_bytes!("images/region-420.jpg");
+    let scale = JpegScale::Eighth;
+    let mut decoder = JpegDecoder::new(ZCursor::new(source));
+    decoder.set_cancel_interval(1);
+    let mut reader = decoder.into_lazy_indexed().unwrap().unwrap();
+    let (nx, ny) = reader.mcu_dimensions();
+    let (w, h) = reader.dimensions(scale);
+    let (_, dy) = reader.mcu_size(scale);
+    let rows = ny - 1..ny;
+    let polls = Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        polls.get() == 2 * nx + 2
+    };
+    assert!(matches!(
+        reader.decode_mcu_region_stripes_with_poll(scale, 0..nx, rows.clone(), &cancel, |_, _| {
+            panic!("cancelled prefix reached the requested stripe")
+        }),
+        Err(DecodeErrors::Cancelled)
+    ));
+    assert!(reader.checkpoint_bytes() > 0);
+
+    let mut pixels = Vec::new();
+    let first_y = rows.start * dy;
+    let visited = reader
+        .decode_mcu_region_stripes_with_poll(scale, 0..nx, rows, &|| false, |y, stripe| {
+            assert_eq!(y, first_y + pixels.len() / (w * 3));
+            pixels.extend_from_slice(stripe);
+            Ok(())
+        })
+        .unwrap();
+    assert!(visited <= (ny - 2) * nx);
+    let mut expected = vec![0; w * h * 3];
+    JpegDecoder::new(ZCursor::new(source))
+        .decode_scaled_into(scale, &mut expected)
+        .unwrap();
+    assert_eq!(pixels, expected[first_y * w * 3..]);
+}
+
+#[test]
 fn sparse_frontier_reuses_prefix_and_retries_after_cancellation() {
     use std::cell::Cell;
     use zune_jpeg::errors::DecodeErrors;
