@@ -423,8 +423,7 @@ fn scan_data(data: &[u8]) -> Vec<core::ops::Range<usize>> {
 }
 
 fn strict_raw_rows(data: &[u8]) -> Result<RawImcuRowStatus, DecodeErrors> {
-    let options = DecoderOptions::default().set_strict_mode(true);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let mut decoder = strict_decoder(data);
     decoder.decode_headers().unwrap();
     let mut raw = decoder.raw_output();
     let count = raw.num_components().unwrap();
@@ -497,8 +496,7 @@ fn scan_cut_short_by_eoi() {
 }
 
 fn assert_strict_completion(data: &[u8], complete: bool) {
-    let options = DecoderOptions::default().set_strict_mode(true);
-    let packed = JpegDecoder::new_with_options(ZCursor::new(data), options).decode();
+    let packed = strict_decoder(data).decode();
     let raw = strict_raw_rows(data);
     if complete {
         packed.unwrap();
@@ -506,6 +504,170 @@ fn assert_strict_completion(data: &[u8], complete: bool) {
     } else {
         assert!(matches!(packed, Err(DecodeErrors::FormatStatic(_))), "{:?}", packed.err());
         assert!(matches!(raw, Err(DecodeErrors::FormatStatic(_))), "{raw:?}");
+    }
+}
+
+fn strict_decoder(data: &[u8]) -> JpegDecoder<ZCursor<&[u8]>> {
+    JpegDecoder::new_with_options(
+        ZCursor::new(data),
+        DecoderOptions::default().set_strict_mode(true),
+    )
+}
+
+fn strict_scanlines(data: &[u8]) -> Result<(), DecodeErrors> {
+    let mut decoder = strict_decoder(data);
+    let mut lines = decoder.scanline_output_complete();
+    lines.start()?;
+    assert_eq!(lines.finish()?, zune_jpeg::ScanlineStatus::Complete);
+    Ok(())
+}
+
+#[test]
+fn strict_markers_after_metadata_require_immediate_framing() {
+    for data in [
+        one_mcu(&[(1, 1); 3], &[&[1], &[2], &[3]]),
+        progression(3, &[(&[1, 2, 3], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]),
+    ] {
+        for scan in scan_data(&data) {
+            for gap in [
+                &[0xff, 0xff][..],
+                &[0xde, 0xad, 0xbe, 0xef],
+                &[0xff, 0],
+                &[0xff, 0xd0],
+            ] {
+                let mut image = data.clone();
+                let comment = [0xff, 0xfe, 0, 2];
+                image.splice(
+                    scan.end..scan.end,
+                    comment.into_iter().chain(gap.iter().copied()),
+                );
+                let valid = gap == [0xff, 0xff];
+                assert_eq!(
+                    strict_decoder(&image).decode().is_ok(),
+                    valid,
+                    "{scan:?} {gap:?}"
+                );
+                assert_eq!(strict_scanlines(&image).is_ok(), valid, "{scan:?} {gap:?}");
+            }
+        }
+    }
+}
+
+/// Four MCUs in a 16x16 4:4:4 frame. Each scan uses the one-bit zero codes
+/// from the frame builders, with padding at each interval boundary.
+fn four_mcus(mut image: Vec<u8>, bits_per_mcu: &[u8], interval: u8) -> Vec<u8> {
+    let sof = image
+        .windows(2)
+        .position(|m| matches!(m, [255, 192 | 194]))
+        .unwrap();
+    image[sof + 5..sof + 9].copy_from_slice(&[0, 16, 0, 16]);
+    let scans = scan_data(&image);
+    assert_eq!(scans.len(), bits_per_mcu.len());
+    for (scan, &width) in scans.into_iter().zip(bits_per_mcu).rev() {
+        let mut bits = Bits::new();
+        bits.put(0, width * if interval == 0 { 4 } else { interval });
+        let mut data = bits.finish();
+        if interval == 2 {
+            data.extend([0xff, 0xd0]);
+            data.extend_from_within(..data.len() - 2);
+        }
+        image.splice(scan, data);
+    }
+    if interval != 0 {
+        let sos = image.windows(2).position(|m| m == [255, 218]).unwrap();
+        image.splice(sos..sos, [0xff, 0xdd, 0, 4, 0, interval]);
+    }
+    image
+}
+
+#[test]
+fn strict_restart_only_between_intervals() {
+    for (interval, trailing) in [(2, 0xd1), (4, 0xd0)] {
+        for image in [
+            four_mcus(one_mcu(&[(1, 1); 3], &[&[1, 2, 3]]), &[6], interval),
+            four_mcus(
+                one_mcu(&[(1, 1); 3], &[&[1], &[2], &[3]]),
+                &[2; 3],
+                interval,
+            ),
+            four_mcus(
+                progression(3, &[(&[1, 2, 3], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]),
+                &[3, 1],
+                interval,
+            ),
+        ] {
+            assert_strict_completion(&image, true);
+            strict_scanlines(&image).unwrap();
+            let indexed = scan_data(&image).len() == 1;
+            assert_eq!(
+                strict_decoder(&image).into_indexed().unwrap().is_some(),
+                indexed
+            );
+            assert_eq!(
+                strict_decoder(&image)
+                    .into_lazy_indexed()
+                    .unwrap()
+                    .is_some(),
+                indexed
+            );
+            for scan in scan_data(&image) {
+                let mut bad = image.clone();
+                bad.splice(scan.end..scan.end, [0xff, trailing]);
+                assert!(strict_decoder(&bad).decode().is_err());
+                let raw = strict_raw_rows(&bad);
+                assert!(
+                    raw.is_err(),
+                    "interval={interval} scan={scan:?} indexed={indexed} {raw:?}"
+                );
+                assert!(strict_scanlines(&bad).is_err());
+                if indexed {
+                    assert!(strict_decoder(&bad).into_indexed().is_err());
+                    assert!(strict_decoder(&bad).into_lazy_indexed().is_err());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_fixed_height_dnl_outside_entropy_lookahead() {
+    for multi in [false, true] {
+        let mut image = if multi {
+            four_mcus(one_mcu(&[(1, 1); 3], &[&[1], &[2], &[3]]), &[2; 3], 0)
+        } else {
+            four_mcus(one_mcu(&[(1, 1); 3], &[&[1, 2, 3]]), &[6], 0)
+        };
+        // Redefine DC zero to take five bits for the four-block scan, one
+        // for the twelve-block scan. Both reach the final AC code at bit 32.
+        let sos = image.windows(2).rposition(|m| m == [255, 218]).unwrap();
+        let mut tables = vec![255, 196, 0, 20, 0];
+        let mut dc = [0; 16];
+        dc[if multi { 4 } else { 0 }] = 1;
+        tables.extend(dc);
+        tables.extend([0, 255, 196, 0, 22, 0x10, 1, 0, 1]);
+        tables.extend([0; 12]);
+        tables.extend([1, 0, 0xf0, 0xea]);
+        image.splice(sos..sos, tables);
+        let scan = scan_data(&image).pop().unwrap();
+        let mut bits = Bits::new();
+        bits.put(0, 23);
+        bits.put(0b100_100_100, 9); // three ZRLs
+        bits.put(0xa000, 16); // run 14 reaches coefficient 63
+        bits.put(512, 10);
+        image.splice(scan, bits.finish());
+        strict_decoder(&image).decode().unwrap();
+        strict_scanlines(&image).unwrap();
+        assert_eq!(
+            strict_decoder(&image).into_indexed().unwrap().is_some(),
+            !multi
+        );
+        let eoi = image.len() - 2;
+        image.splice(eoi..eoi, [255, 220, 0, 4, 0, 16]);
+        assert!(strict_decoder(&image).decode().is_err(), "multi={multi}");
+        assert!(strict_scanlines(&image).is_err());
+        if !multi {
+            assert!(strict_decoder(&image).into_indexed().is_err());
+        }
     }
 }
 

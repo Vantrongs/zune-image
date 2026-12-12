@@ -508,13 +508,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         if self.restart_interval != 0 {
             self.todo -= 1;
-            if self.todo == 0
-                && ordinal + 1 < self.mcu_x * self.mcu_y
-                && !self.consume_due_restart(stream, ordinal + 1)?
-            {
-                return Err(DecodeErrors::FormatStatic(
-                    "Missing indexed JPEG restart marker",
-                ));
+            if self.todo == 0 {
+                self.consume_due_restart(
+                    stream,
+                    ordinal + 1,
+                    ordinal + 1 < self.mcu_x * self.mcu_y,
+                )?;
             }
         }
         Ok(())

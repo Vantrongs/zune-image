@@ -20,12 +20,12 @@ use crate::components::SampleRatios;
 use crate::decoder::{HeaderAppendStateSnapshot, McuDecodeOutput, MAX_COMPONENTS};
 use crate::errors::DecodeErrors;
 use crate::marker::Marker;
-use crate::mcu_prog::get_marker;
+use crate::mcu_prog::{get_marker, read_marker};
 use crate::misc::{calculate_padded_width, setup_component_params};
 use crate::worker::{color_convert, upsample};
 use crate::JpegDecoder;
 
-pub(crate) const MAX_INTER_SCAN_MARKERS: usize = 64;
+const MAX_INTER_SCAN_MARKERS: usize = 64;
 
 /// The size of a DC block for a MCU.
 pub const DCT_BLOCK: usize = 64;
@@ -1240,7 +1240,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.todo = self.todo.wrapping_sub(1);
 
             if self.todo == 0 {
-                let handled_restart = self.consume_due_restart(stream, mcu_row * mcu_width + j + 1)?;
+                let more_mcus = j + 1 < mcu_width || !is_last_row;
+                let handled_restart =
+                    self.consume_due_restart(stream, mcu_row * mcu_width + j + 1, more_mcus)?;
                 if handled_restart && self.pending_dnl_height.is_none() {
                     // Coefficient buffers (`raw_coeff` and `progressive`)
                     // live on the decoder across `decode_into` calls, so
@@ -1416,11 +1418,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.eoi_offset = Some(self.stream_position()?);
                 *stream.seen_eoi() = true;
             } else if let Marker::RST(_) = m {
-                // Read-ahead can latch RST while buffered MCUs still belong to
-                // this interval. Only reset the stream when the interval is due.
-                if self.todo == 0 {
-                    self.handle_rst(stream)?;
-                }
+                // Only consume_due_restart may reset an interval. Read-ahead
+                // can latch RST while buffered MCUs still belong to it.
+                return Ok(McuContinuation::Ok);
             } else if let Marker::SOS = m {
                 // Left latched and unparsed: the caller decides whether another
                 // scan is valid before parsing its header.
@@ -1439,11 +1439,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             } else if let Marker::DNL = m {
                 // DNL on a non-DNL image remains invalid; the expected-DNL
                 // path was consumed above before other marker dispatch.
-                if self.options.strict_mode() {
-                    return Err(DecodeErrors::Format(format!(
-                        "Marker {:?} found where not expected", m
-                    )));
-                }
+                self.check_baseline_marker(*m, is_last_row, 0)?;
                 error!("Unexpected DNL marker in Huffman stream, possibly corrupt jpeg");
                 stream.marker().take();
                 let length = self.stream.get_u16_be_err()?;
@@ -1561,8 +1557,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self, first_marker: Marker, stream: &mut B, final_scan: bool,
         mut parse_setup_marker: impl FnMut(&mut Self, Marker) -> Result<(), DecodeErrors>,
     ) -> Result<InterScanEnd, DecodeErrors> {
-        // Limit iterations to prevent DoS from malicious files.
-
         let inter_scan_snapshot = if self.scan_checkpoint().is_some() {
             Some((
                 HeaderAppendStateSnapshot::capture(self),
@@ -1596,31 +1590,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             };
         }
 
-        // Parse the first marker that triggered this call
-        restore_inter_scan_on_suspend!(parse_setup_marker(self, first_marker));
-        stream.reset();
-        B::reset_arith_tables(&mut self.entropy_tables);
-
+        let mut marker = first_marker;
         let mut markers_seen = 0;
         loop {
-            if !final_scan && markers_seen >= MAX_INTER_SCAN_MARKERS {
-                return Err(DecodeErrors::FormatStatic(
-                    "Too many markers between scans (exceeded limit of 64)",
-                ));
-            }
-            markers_seen += 1;
-            restore_inter_scan_on_suspend!(self.check_cancelled());
-            let marker = restore_inter_scan_on_suspend!(get_marker(&mut self.stream, stream, self.options.strict_mode()));
-
+            self.check_baseline_marker(marker, final_scan, markers_seen)?;
             match marker {
-                // Decided before parsing the SOS header: the image is already complete.
-                // The marker limit and the DNL rule still apply first.
                 Marker::SOS if final_scan => {
-                    if markers_seen > MAX_INTER_SCAN_MARKERS {
-                        return Err(DecodeErrors::FormatStatic(
-                            "Too many markers between scans (exceeded limit of 64)"
-                        ));
-                    }
                     if self.dnl_image {
                         return Err(DecodeErrors::FormatStatic(
                             "JPEG with DNL cannot contain multiple scans"
@@ -1633,11 +1608,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     return Ok(InterScanEnd::SosAfterCompleteScan);
                 }
                 Marker::SOS => {
-                    if markers_seen > MAX_INTER_SCAN_MARKERS {
-                        return Err(DecodeErrors::FormatStatic(
-                            "Too many markers between scans (exceeded limit of 64)",
-                        ));
-                    }
                     restore_inter_scan_on_suspend!(self.parse_marker_inner(Marker::SOS));
                     self.reassemble_extended_xmp();
                     self.invalidate_scan_checkpoint();
@@ -1652,9 +1622,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     *stream.seen_eoi() = true;
                     trace!("Found EOI marker");
                     return Ok(InterScanEnd::Eoi);
-                }
-                Marker::DNL if final_scan && self.options.strict_mode() => {
-                    return Err(DecodeErrors::FormatStatic("DNL must immediately follow the first scan"));
                 }
                 Marker::DAC
                 | Marker::DHT
@@ -1700,7 +1667,39 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     }
                 }
             }
+            if markers_seen == 0 {
+                stream.reset();
+                B::reset_arith_tables(&mut self.entropy_tables);
+            }
+            markers_seen += 1;
+            restore_inter_scan_on_suspend!(self.check_cancelled());
+            marker = restore_inter_scan_on_suspend!(read_marker(
+                &mut self.stream,
+                self.options.strict_mode()
+            ));
         }
+    }
+
+    pub(crate) fn check_baseline_marker(
+        &self, marker: Marker, final_scan: bool, markers_seen: usize,
+    ) -> Result<(), DecodeErrors> {
+        let metadata = !matches!(marker, Marker::SOS | Marker::EOI);
+        if (metadata && !final_scan && markers_seen >= MAX_INTER_SCAN_MARKERS)
+            || (marker == Marker::SOS && markers_seen > MAX_INTER_SCAN_MARKERS)
+        {
+            return Err(DecodeErrors::FormatStatic(
+                "Too many markers between scans (exceeded limit of 64)",
+            ));
+        }
+        if marker == Marker::DNL && self.options.strict_mode() {
+            // A repeated DNL on a deferred-height frame must still reach
+            // validate_dnl_height so it can be checked against the first.
+            let misplaced = if markers_seen == 0 { !self.dnl_image } else { final_scan };
+            if misplaced {
+                return Err(DecodeErrors::FormatStatic("Unexpected DNL after scan"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn check_marker_padding<B: BitStream>(&self, stream: &B) -> Result<(), DecodeErrors> {

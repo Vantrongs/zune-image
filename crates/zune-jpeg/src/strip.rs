@@ -223,10 +223,18 @@ impl StripDecoder {
         &mut self, decoder: &mut JpegDecoder<T>, allow_truncated: bool
     ) -> Result<(), DecodeErrors> {
         decoder.stream.set_position(self.resume)?;
+        let strict = decoder.options.strict_mode();
         loop {
             let pending_sequential = !decoder.is_progressive
                 && self.seen[..decoder.components.len()].contains(&false);
-            let marker = match next_marker(decoder, &mut self.resume, false, |_, _| Ok(())) {
+            let marker = if self.inter_scan_markers == 0 {
+                next_marker(decoder, &mut self.resume, false, |_, _| Ok(()))
+            } else {
+                decoder.check_cancelled()?;
+                crate::mcu_prog::read_marker(&mut decoder.stream, strict)
+            };
+            let marker = match marker {
+                Ok(Marker::RST(_)) if !strict => continue,
                 Ok(marker) => marker,
                 Err(e)
                     if allow_truncated
@@ -244,14 +252,7 @@ impl StripDecoder {
             let metadata = !matches!(marker, Marker::SOS | Marker::EOI);
             let final_scan = !decoder.is_progressive && !pending_sequential;
             if !decoder.is_progressive {
-                let limit = crate::mcu::MAX_INTER_SCAN_MARKERS;
-                if (metadata && !final_scan && self.inter_scan_markers >= limit)
-                    || (marker == Marker::SOS && self.inter_scan_markers > limit)
-                {
-                    return Err(DecodeErrors::FormatStatic(
-                        "Too many markers between scans (exceeded limit of 64)",
-                    ));
-                }
+                decoder.check_baseline_marker(marker, final_scan, self.inter_scan_markers)?;
             }
             let result = match marker {
                 Marker::EOI => {
@@ -259,7 +260,7 @@ impl StripDecoder {
                     break;
                 }
                 Marker::SOS if final_scan => {
-                    if decoder.options.strict_mode() {
+                    if strict {
                         return Err(DecodeErrors::FormatStatic(
                             crate::mcu::SOS_AFTER_COMPLETE_SCAN,
                         ));
@@ -272,11 +273,6 @@ impl StripDecoder {
                     decoder.parse_marker_inner(marker)
                 }
                 Marker::DNL if !decoder.is_progressive && self.inter_scan_markers == 0 => {
-                    if decoder.options.strict_mode() {
-                        return Err(DecodeErrors::Format(alloc::format!(
-                            "Marker {marker:?} found where not expected"
-                        )));
-                    }
                     let skip_dnl = (|| -> Result<(), DecodeErrors> {
                         let length = decoder.stream.get_u16_be_err()?;
                         decoder.stream.skip(usize::from(length).saturating_sub(2))?;
@@ -293,9 +289,6 @@ impl StripDecoder {
                     self.terminated = true;
                     break;
                 }
-                Marker::DNL if final_scan && decoder.options.strict_mode() => {
-                    return Err(DecodeErrors::FormatStatic("Unexpected DNL after completed scan"));
-                }
                 Marker::DNL | Marker::DQT | Marker::DRI | Marker::DAC | Marker::COM | Marker::APP(_) => {
                     decoder.parse_marker_inner(marker)
                 }
@@ -304,7 +297,7 @@ impl StripDecoder {
             if let Err(error) = result {
                 if decoder.is_progressive
                     && marker == Marker::DNL
-                    && !decoder.options.strict_mode()
+                    && !strict
                     && !error.is_recoverable_eof()
                     && !matches!(error, DecodeErrors::Cancelled | DecodeErrors::IoErrors(_))
                 {
@@ -325,7 +318,7 @@ impl StripDecoder {
             self.inter_scan_markers = if metadata { self.inter_scan_markers + 1 } else { 0 };
             self.resume = decoder.stream_position()?;
         }
-        if decoder.options.strict_mode() && !self.truncated && self.seen[..decoder.components.len()].contains(&false) {
+        if strict && !self.truncated && self.seen[..decoder.components.len()].contains(&false) {
             return Err(DecodeErrors::FormatStatic("Missing component scan"));
         }
         decoder.reassemble_extended_xmp();

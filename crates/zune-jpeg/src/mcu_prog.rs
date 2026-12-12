@@ -437,7 +437,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
             }
 
-            match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
+            match read_marker(&mut self.stream, self.options.strict_mode()) {
                 Ok(marker_n) => {
                     marker = marker_n;
                 }
@@ -1197,31 +1197,38 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             return Err(DecodeErrors::FormatStatic("Progressive EOB run exceeds its interval"));
         }
         if self.todo == 0 {
-            let handled_restart = self.consume_due_restart(stream, completed)?;
-            if more_mcus && self.options.strict_mode() && !handled_restart {
-                return Err(DecodeErrors::FormatStatic("Missing progressive restart marker"));
-            }
+            self.consume_due_restart(stream, completed, more_mcus)?;
         }
         Ok(())
     }
 
     /// Returns whether this MCU ended at a restart marker.
     pub(crate) fn consume_due_restart<B: BitStream>(
-        &mut self, stream: &mut B, completed: usize,
+        &mut self, stream: &mut B, completed: usize, more_mcus: bool,
     ) -> Result<bool, DecodeErrors> {
         debug_assert_eq!(self.todo, 0);
         if self.options.strict_mode() {
-            let marker = get_marker(&mut self.stream, stream, true)?;
-            if let Marker::RST(n) = marker {
-                let expected = ((completed / self.restart_interval - 1) % 8) as u8;
-                if n != expected {
-                    return Err(DecodeErrors::FormatStatic("Unexpected restart marker number"));
-                }
+            // RST separates intervals. At a known scan end leave the marker
+            // (including any prefetched RST) for the scan terminator check.
+            if !more_mcus && !self.expects_dnl {
+                return Ok(false);
             }
+            let marker = get_marker(&mut self.stream, stream, true)?;
             *stream.marker() = Some(marker);
-            let restarted = matches!(marker, Marker::RST(_));
+            if self.expects_dnl && marker == Marker::DNL {
+                return Ok(false);
+            }
+            let Marker::RST(n) = marker else {
+                return Err(DecodeErrors::FormatStatic("Missing restart marker"));
+            };
+            let expected = (completed / self.restart_interval - 1) % 8;
+            if usize::from(n) != expected {
+                return Err(DecodeErrors::FormatStatic(
+                    "Unexpected restart marker number",
+                ));
+            }
             self.handle_rst(stream)?;
-            return Ok(restarted);
+            return Ok(true);
         }
         stream.refill(&mut self.stream)?;
 
@@ -1583,8 +1590,13 @@ where
         return Ok(marker);
     }
 
-    // read until we get a marker
+    read_marker(reader, strict)
+}
 
+/// Outside entropy data there is no bit buffer or byte stuffing to resolve.
+pub(crate) fn read_marker<T: ZByteReaderTrait>(
+    reader: &mut ZReader<T>, strict: bool,
+) -> Result<Marker, DecodeErrors> {
     while !reader.eof()? {
         let marker = reader.read_u8_err()?;
 
