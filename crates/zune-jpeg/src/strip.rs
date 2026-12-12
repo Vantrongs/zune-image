@@ -109,6 +109,18 @@ struct ScanCursor {
     entropy: BitstreamStateSnapshot,
 }
 
+impl ScanCursor {
+    fn initial(position: usize, restart: usize) -> Self {
+        Self {
+            stopped: false,
+            position,
+            todo: if restart == 0 { usize::MAX } else { restart },
+            predictions: [(0, 0); MAX_COMPONENTS],
+            entropy: BitstreamStateSnapshot::None,
+        }
+    }
+}
+
 struct Scan {
     sos: SosParamsSnapshot,
     cursor: ScanCursor,
@@ -136,7 +148,89 @@ pub(crate) struct StripDecoder {
     blocks: [Vec<i16>; MAX_COMPONENTS],
 }
 
+// One contiguous group per boundary. The implicit origin needs only SOS
+// offsets. All table banks and scan parameters stay in the directory.
+pub(crate) struct StripCheckpoints {
+    starts: Box<[usize]>,
+    cursors: Vec<ScanCursor>,
+    spacing: usize,
+    limit: usize,
+}
+
+impl StripCheckpoints {
+    pub(crate) fn new(index: &StripDecoder, strips: usize, budget: usize) -> Self {
+        const INITIAL_SPACING: usize = 8;
+        let starts = index.scans.iter().map(|s| s.cursor.position).collect();
+        let bytes = index.scans.len() * core::mem::size_of::<ScanCursor>();
+        Self {
+            starts,
+            cursors: Vec::new(),
+            spacing: INITIAL_SPACING,
+            limit: (budget / bytes).min((strips - 1) / INITIAL_SPACING),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.cursors.capacity() * core::mem::size_of::<ScanCursor>()
+    }
+
+    pub(crate) fn directory_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.starts)
+    }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.limit * self.starts.len() * core::mem::size_of::<ScanCursor>()
+    }
+
+    pub(crate) fn record(&mut self, index: &StripDecoder, strip: usize) {
+        let scans = self.starts.len();
+        let count = self.cursors.len() / scans;
+        if self.limit == 0 || strip != (count + 1) * self.spacing {
+            return;
+        }
+        if count == self.limit {
+            // Keep boundaries 2, 4, ... in place without a second allocation.
+            for i in 0..count / 2 {
+                let start = (2 * i + 1) * scans;
+                self.cursors.copy_within(start..start + scans, i * scans);
+            }
+            self.cursors.truncate(count / 2 * scans);
+            self.spacing *= 2;
+            if strip % self.spacing != 0 {
+                return;
+            }
+        } else if self.cursors.len() == self.cursors.capacity() {
+            let capacity = (2 * count).max(1).min(self.limit);
+            self.cursors.reserve_exact((capacity - count) * scans);
+        }
+        self.cursors.extend(index.scans.iter().map(|s| s.cursor));
+    }
+
+    pub(crate) fn nearest(&self, strip: usize) -> usize {
+        (strip / self.spacing).min(self.cursors.len() / self.starts.len()) * self.spacing
+    }
+
+    pub(crate) fn restore(&self, index: &mut StripDecoder, strip: usize) {
+        for (i, scan) in index.scans.iter_mut().enumerate() {
+            scan.pending = None;
+            scan.cursor = if strip == 0 {
+                ScanCursor::initial(self.starts[i], scan.restart)
+            } else {
+                self.cursors[(strip / self.spacing - 1) * self.starts.len() + i]
+            };
+        }
+    }
+}
+
 impl StripDecoder {
+    pub(crate) fn release_blocks(&mut self) {
+        self.blocks = Default::default();
+    }
+
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.blocks.iter().map(Vec::capacity).sum::<usize>() * core::mem::size_of::<i16>()
+    }
+
     pub(crate) fn index<T: ZByteReaderTrait>(
         decoder: &mut JpegDecoder<T>,
     ) -> Result<Self, DecodeErrors> {
@@ -202,17 +296,7 @@ impl StripDecoder {
                     }; 2],
                 )
             }),
-            cursor: ScanCursor {
-                stopped: false,
-                position: decoder.stream_position()?,
-                entropy: BitstreamStateSnapshot::None,
-                todo: if decoder.restart_interval == 0 {
-                    usize::MAX
-                } else {
-                    decoder.restart_interval
-                },
-                predictions: [(0, 0); MAX_COMPONENTS],
-            },
+            cursor: ScanCursor::initial(decoder.stream_position()?, decoder.restart_interval),
             pending: None,
         });
         if decoder.is_progressive {

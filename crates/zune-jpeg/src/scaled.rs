@@ -349,6 +349,24 @@ impl ScaledOutput {
         Ok(())
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let samples = self.planes.iter().map(|p| p.samples.capacity()).sum::<usize>()
+            + self.rows.iter().map(Vec::capacity).sum::<usize>();
+        core::mem::size_of::<Self>()
+            + self.planes.capacity() * core::mem::size_of::<ScaledPlane>()
+            + samples * core::mem::size_of::<i16>()
+    }
+
+    pub(crate) fn needs_previous_row(&self) -> bool {
+        self.planes.iter().any(|p| {
+            p.vertical_expand == 2 && match p.horizontal_expand {
+                1 => p.fancy,
+                2 => p.fancy_horizontal,
+                _ => false,
+            }
+        })
+    }
+
     pub(crate) fn ready_rows(&self, height: usize) -> usize {
         let end = (self.stripe.unwrap() + 1) * self.stripe_height;
         if end >= height {

@@ -45,6 +45,9 @@ use crate::upsampler::{
     generic_sampler, upsample_no_op
 };
 
+mod progressive;
+pub use progressive::ProgressiveStripIndex;
+
 /// Maximum components
 pub(crate) const MAX_COMPONENTS: usize = 4;
 
@@ -2812,14 +2815,21 @@ where
             .is_some_and(|s| usize::from(s.sos_snapshot.num_scans) != self.components.len())
     }
 
+    fn scanline_sampling(&self) -> Option<(usize, usize)> {
+        if self.components.len() == 1 {
+            return Some((1, 1));
+        }
+        let h = self.components.iter().map(|c| c.horizontal_sample).max()?;
+        let v = self.components.iter().map(|c| c.vertical_sample).max()?;
+        Some((h, v))
+    }
+
     fn scanline_workspace_bytes(&self) -> Option<usize> {
         use core::mem::size_of;
         let (width, height) = self.dimensions()?;
         let (out_width, _) = self.output_dimensions()?;
         let normalize_gray = self.components.len() == 1;
-        let h = self.components.iter().map(|c| c.horizontal_sample).max()?;
-        let v = self.components.iter().map(|c| c.vertical_sample).max()?;
-        let (h, v) = if normalize_gray { (1, 1) } else { (h, v) };
+        let (h, v) = self.scanline_sampling()?;
         let mx = width.div_ceil(8 * h);
         let my = height.div_ceil(8 * v);
         let buffered = self.is_progressive || self.first_scan_is_partial();
@@ -3768,6 +3778,9 @@ where
                     .capacity()
                     .saturating_mul(core::mem::size_of::<ExtendedXmpSegment>())
             );
+        for gain in &self.info.gain_map_info {
+            total = total.saturating_add(gain.data.capacity());
+        }
         for chunk in &self.icc_data {
             total = total.saturating_add(chunk.data.capacity());
         }

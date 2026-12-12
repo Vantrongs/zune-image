@@ -722,3 +722,323 @@ fn missing_component_scans() {
             .contains("Missing component"));
     }
 }
+
+fn progressive_reference(data: &[u8], options: DecoderOptions) -> (Vec<u8>, usize) {
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    let mut session = decoder.scanline_output_complete();
+    assert_eq!(session.start().unwrap(), ScanlineStatus::Ready);
+    let stride = session.output_row_bytes().unwrap();
+    let height = session.output_height().unwrap();
+    let mut pixels = vec![0; height * stride];
+    while session.output_scanline() < height {
+        let start = session.output_scanline() * stride;
+        assert!(matches!(
+            session
+                .read_scanlines(&mut pixels[start..], stride)
+                .unwrap(),
+            ScanlineReadStatus::RowsProcessed { rows: 1.. }
+        ));
+    }
+    assert_eq!(session.finish().unwrap(), ScanlineStatus::Complete);
+    (pixels, stride)
+}
+
+const RESTART: &[u8] = include_bytes!("../../../test-images/jpeg/progressive_restart_420.jpg");
+const GRAY: &[u8] = include_bytes!("../../../test-images/jpeg/down_sampled_grayscale_prog.jpg");
+
+fn check_seeks(data: &[u8], options: DecoderOptions, vertical: usize) {
+    let options = options.set_strict_mode(true);
+    let (reference, stride) = progressive_reference(data, options);
+    let height = reference.len() / stride;
+    let mut index = JpegDecoder::new_with_options(ZCursor::new(data), options)
+        .into_progressive_index(65536)
+        .unwrap()
+        .unwrap();
+    assert_eq!(index.output_row_bytes(), stride);
+    assert_eq!(index.dimensions().1, height);
+    assert_eq!(index.eoi_offset(), None);
+    assert_eq!(index.checkpoint_bytes(), 0);
+    let base = index.retained_bytes();
+    let side = options
+        .jpeg_get_scale()
+        .map_or(8, |s| 8 * s.numerator() / s.denominator());
+    let boundary = side * vertical * 8;
+    for (i, first) in [
+        0,
+        height - 1,
+        boundary,
+        boundary + 1,
+        boundary - 1,
+        boundary + 1,
+        1,
+        height / 2,
+        height / 2,
+        height - 1,
+        0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let first = first.min(height - 1);
+        let end = if first == 0 { 1 } else { (first + 19).min(height) };
+        let mut crop = vec![0; (end - first) * stride];
+        index.read_rows(first, &mut crop).unwrap();
+        assert!(
+            crop == reference[first * stride..end * stride],
+            "rows {first}..{end}, {options:?}"
+        );
+        if first == 0 {
+            assert_eq!(index.eoi_offset(), None);
+        }
+        if end == height {
+            assert_eq!(index.eoi_offset(), Some(data.len()));
+            assert!(index.checkpoint_bytes() > 0);
+        }
+        if i % 2 == 1 {
+            index.release_workspace();
+            assert_eq!(index.retained_bytes(), base + index.checkpoint_bytes());
+        }
+    }
+}
+
+#[test]
+fn progressive_seek_parity() {
+    use zune_core::colorspace::ColorSpace;
+    let mut changed = RESTART.to_vec();
+    let at = changed
+        .windows(2)
+        .enumerate()
+        .filter(|(_, b)| *b == [255, 218])
+        .nth(1)
+        .unwrap()
+        .0;
+    let mut dqt = vec![255, 219, 0, 67, 0];
+    dqt.extend_from_slice(&[7; 64]);
+    changed.splice(at..at, dqt);
+    for (data, vertical, color) in [
+        (changed.as_slice(), 2, ColorSpace::RGB),
+        (RESTART, 2, ColorSpace::Luma),
+        (
+            include_bytes!("../../../test-images/jpeg/progressive_420_webcodecs.jpg"),
+            2,
+            ColorSpace::RGBA,
+        ),
+        (
+            include_bytes!("../../../test-images/jpeg/progressive_444_65x67.jpg"),
+            1,
+            ColorSpace::RGB,
+        ),
+        (
+            include_bytes!("../../../test-images/jpeg/progressive_422_65x67.jpg"),
+            1,
+            ColorSpace::RGB,
+        ),
+        (
+            include_bytes!("images/progressive-cmyk.jpg"),
+            1,
+            ColorSpace::CMYK,
+        ),
+        (
+            include_bytes!("images/progressive-ycck.jpg"),
+            1,
+            ColorSpace::RGB,
+        ),
+        (GRAY, 1, ColorSpace::Luma),
+    ] {
+        for scale in [
+            JpegScale::Full,
+            JpegScale::Half,
+            JpegScale::Quarter,
+            JpegScale::Eighth,
+        ] {
+            let options = DecoderOptions::default()
+                .jpeg_set_out_colorspace(color)
+                .jpeg_set_scale(scale);
+            check_seeks(data, options, vertical);
+        }
+    }
+}
+
+#[test]
+fn checkpoint_inside_restart_interval_and_eob_run() {
+    // Repack the control's two intervals as six single-block rows each.
+    // Strip eight ends inside a three-block EOB run in both AC scans.
+    let mut data = include_bytes!("images/progressive-ac-control.jpg").to_vec();
+    let sof = data.windows(2).position(|b| b == [255, 194]).unwrap();
+    data[sof + 5..sof + 9].copy_from_slice(&[0, 96, 0, 8]);
+    let dri = data.windows(2).position(|b| b == [255, 221]).unwrap();
+    data[dri + 5] = 6;
+    let restarts: Vec<_> = data
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, b)| (b == [255, 208]).then_some(i))
+        .collect();
+    // Six zero DC codes, then two EOB runs (01 each) per AC interval.
+    for (i, bits) in restarts.into_iter().zip([0x03, 0x5f, 0x5f]) {
+        data[i - 1] = bits;
+        data[i + 2] = bits;
+    }
+    check_seeks(&data, DecoderOptions::default(), 1);
+}
+
+#[test]
+fn scaled_vertical_filter_crosses_checkpoint() {
+    check_seeks(
+        include_bytes!("../../../test-images/jpeg/benchmarks/speed_bench_prog_v_sampling.jpg"),
+        DecoderOptions::default().jpeg_set_scale(JpegScale::Quarter),
+        2,
+    );
+}
+
+#[test]
+fn cancelled_checkpoint_strip_is_replayed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zune_jpeg::{errors::DecodeErrors, NeverCancel};
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let (reference, stride) = progressive_reference(RESTART, options);
+    let mut index = JpegDecoder::new_with_options(ZCursor::new(RESTART), options)
+        .into_progressive_index(65536)
+        .unwrap()
+        .unwrap();
+    // Seven strips emitted 7 * 16 rows less the two delayed rows.
+    let mut row = vec![0; stride];
+    index.read_rows(109, &mut row).unwrap();
+    let polls = AtomicUsize::new(0);
+    index.set_cancel(move || polls.fetch_add(1, Ordering::Relaxed) >= 6);
+    assert!(matches!(
+        index.read_rows(110, &mut row),
+        Err(DecodeErrors::Cancelled)
+    ));
+    assert_eq!(index.checkpoint_bytes(), 0);
+    assert_eq!(index.eoi_offset(), None);
+    index.set_cancel(NeverCancel);
+    for y in [110, 255, 129] {
+        index.read_rows(y, &mut row).unwrap();
+        assert_eq!(row, reference[y * stride..(y + 1) * stride]);
+        assert!(index.checkpoint_bytes() > 0);
+    }
+}
+
+#[test]
+fn strict_progressive_index_rechecks_cached_first_scan() {
+    let mut data = RESTART.to_vec();
+    let sos = data.windows(2).position(|b| b == [255, 218]).unwrap();
+    // An initial DC scan cannot refine an earlier scan.
+    data[sos + 13] = 0x10;
+    let mut decoder = JpegDecoder::new(ZCursor::new(data));
+    decoder.decode_headers().unwrap();
+    assert!(matches!(
+        decoder.into_progressive_index(65536),
+        Err(zune_jpeg::errors::DecodeErrors::SosError(_))
+    ));
+}
+
+#[test]
+fn damaged_strip_never_publishes_a_boundary_or_eoi() {
+    assert!(
+        JpegDecoder::new(ZCursor::new(&RESTART[..RESTART.len() - 2]))
+            .into_progressive_index(65536)
+            .is_err()
+    );
+    // Each restart interval in the final refinement scan covers one block row.
+    // Break the second row in the eighth strip, after all earlier scans advanced.
+    let mut damaged = RESTART.to_vec();
+    let last = damaged.windows(2).rposition(|b| b == [255, 218]).unwrap();
+    let rst = damaged[last..]
+        .windows(2)
+        .enumerate()
+        .filter(|(_, b)| b[0] == 255 && (208..=215).contains(&b[1]))
+        .nth(15)
+        .unwrap()
+        .0;
+    damaged[last + rst + 1] ^= 1;
+    let mut index = JpegDecoder::new(ZCursor::new(&damaged))
+        .into_progressive_index(65536)
+        .unwrap()
+        .unwrap();
+    let mut row = vec![0; index.output_row_bytes()];
+    for _ in 0..2 {
+        index.read_rows(109, &mut row).unwrap();
+        assert_eq!(index.eoi_offset(), None);
+        let err = index.read_rows(255, &mut row).unwrap_err();
+        assert!(
+            err.to_string().contains("Unexpected restart marker number"),
+            "{err}"
+        );
+        assert_eq!(index.checkpoint_bytes(), 0);
+        assert_eq!(index.eoi_offset(), None);
+    }
+}
+
+#[test]
+fn unsupported_progressive_indexes() {
+    let data = include_bytes!("images/progressive-fractional-17x121.jpg");
+    let options = DecoderOptions::default().jpeg_set_scale(JpegScale::Half);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    assert!(!decoder.can_index_progressive().unwrap());
+    assert_eq!(
+        decoder.scanline_output_complete().start().unwrap(),
+        ScanlineStatus::Ready
+    );
+    assert!(decoder.into_progressive_index(65536).unwrap().is_none());
+    assert!(
+        JpegDecoder::new(ZCursor::new(include_bytes!("images/optimized-24x16.jpg")))
+            .into_progressive_index(65536)
+            .unwrap()
+            .is_none()
+    );
+    #[cfg(feature = "arith")]
+    assert!(JpegDecoder::new(ZCursor::new(include_bytes!(
+        "../../../test-images/jpeg/arith/prog-restart.jpg"
+    )))
+    .into_progressive_index(65536)
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn tight_budget_thins_old_boundaries_and_continues_recording() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let (reference, stride) = progressive_reference(GRAY, options);
+    let open = |budget| {
+        JpegDecoder::new_with_options(ZCursor::new(GRAY), options)
+            .into_progressive_index(budget)
+            .unwrap()
+            .unwrap()
+    };
+    let mut row = vec![0; stride];
+    let mut probe = open(usize::MAX);
+    probe.read_rows(63, &mut row).unwrap();
+    let one = probe.checkpoint_bytes();
+    assert!(one > 0);
+    for slots in [0, 1, 2, 3] {
+        let budget = slots * one + one / 2;
+        let mut index = open(budget);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let check = Arc::clone(&polls);
+        index.set_cancel(move || {
+            check.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        // After 85 strips even a single slot must have moved on to strip 64.
+        for y in [674, 0, 512, 310, 674] {
+            index.release_workspace();
+            polls.store(0, Ordering::Relaxed);
+            index.read_rows(y, &mut row).unwrap();
+            assert!(row == reference[y * stride..(y + 1) * stride]);
+            assert_eq!(index.checkpoint_bytes(), slots * one);
+            if y == 512 && slots > 0 {
+                // Starting at strip 64 takes exactly the same work as strip zero.
+                let restored = polls.load(Ordering::Relaxed);
+                index.release_workspace();
+                polls.store(0, Ordering::Relaxed);
+                index.read_rows(0, &mut row).unwrap();
+                assert_eq!(polls.load(Ordering::Relaxed), restored);
+            }
+        }
+    }
+}

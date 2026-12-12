@@ -588,3 +588,43 @@ fn cancelled_indexed_dht_releases_marker_allocations() {
     assert_eq!(cancelled, after_checkpoints);
     assert_eq!(retried, after_checkpoints);
 }
+
+#[test]
+fn progressive_retention_matches_live_allocations() {
+    use zune_jpeg::JpegScale;
+    let mut image =
+        include_bytes!("../../../test-images/jpeg/progressive_restart_420.jpg").to_vec();
+    let gain = b"urn:iso:std:iso:ts:21496:-1\0payload";
+    image.splice(
+        2..2,
+        [255, 226, 0, (gain.len() + 2) as u8]
+            .into_iter()
+            .chain(gain.iter().copied()),
+    );
+    let data = image.as_slice();
+    for scale in [JpegScale::Full, JpegScale::Half] {
+        let opts = DecoderOptions::default().jpeg_set_scale(scale);
+        let mut row = [0; 256 * 3];
+        LIVE.set(0);
+        PEAK.set(0);
+        COUNTING.set(true);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), opts);
+        decoder.decode().unwrap();
+        let mut index = decoder.into_progressive_index(65536).unwrap().unwrap();
+        let base = index.retained_bytes();
+        let bound = index.workspace_bytes().unwrap();
+        assert_eq!(base, LIVE.get() as usize);
+        let stride = index.output_row_bytes();
+        index
+            .read_rows(index.dimensions().1 - 1, &mut row[..stride])
+            .unwrap();
+        assert_eq!(index.retained_bytes(), LIVE.get() as usize);
+        assert!(index.retained_bytes() <= bound);
+        index.release_workspace();
+        assert_eq!(index.retained_bytes(), LIVE.get() as usize);
+        assert_eq!(index.retained_bytes(), base + index.checkpoint_bytes());
+        drop(index);
+        COUNTING.set(false);
+        assert_eq!(LIVE.get(), 0);
+    }
+}

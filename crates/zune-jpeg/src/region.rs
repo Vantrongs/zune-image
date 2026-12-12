@@ -210,10 +210,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.skip_indexed_trailer_metadata = skip;
     }
 
-    /// Read the headers and check whether the first scan supports indexed decoding.
-    /// Leaves the decoder available for indexed or sequential decoding with its
-    /// configured options. Index construction still validates the entropy and trailer.
-    pub fn can_index(&mut self) -> Result<bool, DecodeErrors> {
+    pub(crate) fn read_index_headers(&mut self) -> Result<(), DecodeErrors> {
         if self.skipped_header_bytes {
             return Err(Self::EXTRA_HEADER_BYTES);
         }
@@ -227,13 +224,12 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.options = options;
             headers?;
         }
+        Ok(())
+    }
 
-        let start = self.scan_state.as_deref().unwrap();
-        if self.info.sof != SOFMarkers::BaselineDct || start.scan_start_expects_dnl {
-            return Ok(false);
-        }
+    pub(crate) fn validated_first_scan(&self) -> Result<&[usize], DecodeErrors> {
         // A previous decode may have advanced past the first scan or parsed it leniently.
-        let sos = &start.sos_snapshot;
+        let sos = &self.scan_state.as_ref().unwrap().sos_snapshot;
         let scan = &sos.z_order[..usize::from(sos.num_scans)];
         crate::headers::validate_strict_sos(
             self,
@@ -243,6 +239,20 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             sos.succ_high,
             sos.succ_low,
         )?;
+        Ok(scan)
+    }
+
+    /// Read the headers and check whether the first scan supports indexed decoding.
+    /// Leaves the decoder available for indexed or sequential decoding with its
+    /// configured options. Index construction still validates the entropy and trailer.
+    pub fn can_index(&mut self) -> Result<bool, DecodeErrors> {
+        self.read_index_headers()?;
+        let start = self.scan_state.as_deref().unwrap();
+        if self.info.sof != SOFMarkers::BaselineDct || start.scan_start_expects_dnl {
+            return Ok(false);
+        }
+        let sos = &start.sos_snapshot;
+        let scan = self.validated_first_scan()?;
         if scan.len() != self.components.len() {
             return Ok(false);
         }
@@ -407,6 +417,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         Ok(Some(IndexedJpeg(indexed)))
     }
 
+    pub(crate) fn release_reconstruction_buffers(&mut self) {
+        self.upsampler_scratch = Vec::new();
+        for c in &mut self.components {
+            c.raw_coeff = Vec::new();
+            c.upsample_dest = Vec::new();
+            c.row_up = Vec::new();
+            c.row = Vec::new();
+            c.first_row_upsample_dest = Vec::new();
+        }
+    }
+
     fn prepare_index<const DEFERRED: bool>(
         mut self,
     ) -> Result<Option<RegionDecoder<T, DEFERRED>>, DecodeErrors> {
@@ -426,14 +447,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
         self.release_indexed_header_storage();
         // Indexed reconstruction owns its cropped planes, even after a full-width decode.
-        self.upsampler_scratch = Vec::new();
-        for c in &mut self.components {
-            c.raw_coeff = Vec::new();
-            c.upsample_dest = Vec::new();
-            c.row_up = Vec::new();
-            c.row = Vec::new();
-            c.first_row_upsample_dest = Vec::new();
-        }
+        self.release_reconstruction_buffers();
         let index = if self.restart_interval == 0 {
             Index::Sparse(SparseIndex::new(
                 self.mcu_x,
