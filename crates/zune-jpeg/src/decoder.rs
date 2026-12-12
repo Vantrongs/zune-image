@@ -395,6 +395,7 @@ pub struct JpegDecoder<T> {
     pub(crate) eoi_offset: Option<usize>,
     // Indicate whether headers have been decoded
     pub(crate) headers_decoded:  bool,
+    pub(crate) skipped_header_bytes: bool,
     pub(crate) seen_sof:         bool,
 
     // exif data, lifted from app2
@@ -2456,6 +2457,7 @@ where
             eoi_offset: None,
             skip_indexed_trailer_metadata: false,
             headers_decoded:             false,
+            skipped_header_bytes:        false,
             seen_sof:                    false,
             icc_data:                    vec![],
             is_mjpeg:                    false,
@@ -3241,6 +3243,10 @@ where
             self.extended_xmp_bytes_received = 0;
         }
     }
+
+    pub(crate) const EXTRA_HEADER_BYTES: DecodeErrors =
+        DecodeErrors::FormatStatic("[strict-mode]: Extra bytes between headers");
+
     /// Decode Decoder headers
     ///
     /// This routine takes care of parsing supported headers from a Decoder
@@ -3315,14 +3321,10 @@ where
                 let marker = Marker::from_u8(m);
                 if let Some(n) = marker {
                     if bytes_before_marker > 3 {
-                        if self.options.strict_mode()
-                        /*No reason to use this*/
-                        {
-                            return Err(DecodeErrors::FormatStatic(
-                                "[strict-mode]: Extra bytes between headers"
-                            ));
+                        if self.options.strict_mode() {
+                            return Err(Self::EXTRA_HEADER_BYTES);
                         }
-
+                        self.skipped_header_bytes = true;
                         error!(
                             "Extra bytes {} before marker 0xFF{:X}",
                             bytes_before_marker - 3,

@@ -214,6 +214,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Leaves the decoder available for indexed or sequential decoding with its
     /// configured options. Index construction still validates the entropy and trailer.
     pub fn can_index(&mut self) -> Result<bool, DecodeErrors> {
+        if self.skipped_header_bytes {
+            return Err(Self::EXTRA_HEADER_BYTES);
+        }
         if self.headers_decoded {
             // Lenient header parsing may have substituted MultiBand.
             self.resolve_input_colorspace(true)?;

@@ -1413,6 +1413,34 @@ fn eighth_scale_keeps_ac_in_each_component_with_a_larger_transform() {
 }
 
 #[test]
+fn indexed_headers_reject_skipped_bytes_but_allow_marker_fill() {
+    for (gap, valid) in [([0xde, 0xad, 0xbe, 0xef], false), ([0xff; 4], true)] {
+        let mut image = one_mcu(&[(1, 1)], &[&[1]]);
+        let sof = image.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+        image.splice(sof..sof, gap);
+        for cached in [false, true] {
+            let make = || {
+                let mut decoder = JpegDecoder::new(ZCursor::new(&image));
+                if cached {
+                    decoder.decode_headers().unwrap();
+                }
+                decoder
+            };
+            let check = |result: Result<bool, DecodeErrors>| {
+                if valid {
+                    assert!(result.unwrap());
+                } else {
+                    assert!(matches!(result, Err(DecodeErrors::FormatStatic(_))), "cached={cached}");
+                }
+            };
+            check(make().can_index());
+            check(make().into_indexed().map(|index| index.is_some()));
+            check(make().into_lazy_indexed().map(|index| index.is_some()));
+        }
+    }
+}
+
+#[test]
 fn can_index_revalidates_lenient_input_colorspace() {
     let image = one_mcu(&[(1, 1); 2], &[&[1, 2]]);
     let make = || JpegDecoder::new(ZCursor::new(&image));
