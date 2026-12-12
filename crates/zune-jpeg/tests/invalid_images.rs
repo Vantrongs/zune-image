@@ -631,6 +631,46 @@ fn strict_restart_only_between_intervals() {
     }
 }
 
+fn grayscale_restart_scan(height: u8, interval: u8, entropy: &[u8]) -> Vec<u8> {
+    let mut image = one_mcu(&[(1, 1)], &[&[1]]);
+    let sof = image.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    image[sof + 6] = height;
+    image.splice(scan_data(&image).pop().unwrap(), entropy.iter().copied());
+    let sos = image.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+    image.splice(sos..sos, [0xff, 0xdd, 0, 4, 0, interval]);
+    image
+}
+
+#[test]
+fn strict_dnl_restart_after_buffered_rows() {
+    let fixed = grayscale_restart_scan(16, 2, &[0x0f]);
+    let expected = strict_decoder(&fixed).decode().unwrap();
+    let image = grayscale_restart_scan(0, 2, &[0x0f, 0xff, 0xdc, 0, 4, 0, 16]);
+    for limit in [16, 24] {
+        let options = DecoderOptions::default().set_strict_mode(true).set_max_height(limit);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&image), options);
+        assert_eq!(decoder.decode().unwrap(), expected, "max_height={limit}");
+        assert_eq!(decoder.eoi_offset(), Some(image.len()));
+    }
+
+    // Three rows buffered before DNL, with no RST0 after the second.
+    let missing = grayscale_restart_scan(0, 2, &[0x03, 0xff, 0xdc, 0, 4, 0, 24]);
+    let options = DecoderOptions::default().set_strict_mode(true).set_max_height(24);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&missing), options);
+    assert!(matches!(decoder.decode(), Err(DecodeErrors::FormatStatic("Missing restart marker"))));
+}
+
+#[test]
+fn strict_dnl_no_trailing_restart_at_height_limit() {
+    let options = DecoderOptions::default().set_strict_mode(true).set_max_height(8);
+    let image = grayscale_restart_scan(0, 1, &[0x3f, 0xff, 0xdc, 0, 4, 0, 8]);
+    JpegDecoder::new_with_options(ZCursor::new(&image), options).decode().unwrap();
+    let trailing = grayscale_restart_scan(0, 1, &[0x3f, 0xff, 0xd0, 0xff, 0xdc, 0, 4, 0, 8]);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&trailing), options);
+    assert!(decoder.decode().is_err());
+    assert_eq!(decoder.eoi_offset(), None);
+}
+
 #[test]
 fn strict_fixed_height_dnl_outside_entropy_lookahead() {
     for multi in [false, true] {

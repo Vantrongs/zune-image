@@ -380,7 +380,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         tmp: &mut tmp,
                         stream: &mut stream,
                         progressive: &mut *progressive_mcus,
-                        is_last_row: i + 1 >= scan_mcu_height,
+                        is_last_row: match self.pending_dnl_height {
+                            Some(height) => i + 1 >= self.dnl_scan_rows(height, true)?,
+                            None => i + 1 >= scan_mcu_height,
+                        },
                         scaled: match output {
                             McuDecodeOutput::Scaled(scaled) => Some(&mut **scaled),
                             _ => None,

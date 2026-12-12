@@ -1211,8 +1211,13 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         if self.options.strict_mode() {
             // RST separates intervals. At a known scan end leave the marker
             // (including any prefetched RST) for the scan terminator check.
-            if !more_mcus && !self.expects_dnl {
+            if !more_mcus {
                 return Ok(false);
+            }
+            // Once DNL has been read, any remaining MCUs are already in the
+            // bit buffer. A restart cannot come from the trailer.
+            if self.pending_dnl_height.is_some() {
+                return Err(DecodeErrors::FormatStatic("Missing restart marker"));
             }
             let marker = get_marker(&mut self.stream, stream, true)?;
             *stream.marker() = Some(marker);
