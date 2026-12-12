@@ -288,6 +288,13 @@ fn extended_huffman_12_bit_headers() {
 #[test]
 fn progressive_huffman_12_bit_headers() {
     assert_twelve_bit_size(0xC2);
+    for precision in [12, 8] {
+        let data = grayscale_fixture(0xC2, precision);
+        let mut decoder = JpegDecoder::new(ZCursor::new(&data));
+        assert_eq!(decoder.can_index_progressive().unwrap(), precision == 8);
+        assert_eq!(decoder.dimensions(), Some((32, 32)));
+        assert_eq!(decoder.info().unwrap().pixel_density, precision);
+    }
 }
 
 #[test]

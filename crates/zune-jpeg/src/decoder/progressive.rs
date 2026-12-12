@@ -24,10 +24,14 @@ pub struct ProgressiveStripIndex<T> {
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Check progressive strip eligibility without consuming the decoder.
-    /// This checks the layout only. Use the normal scanline path on `false`.
+    /// Checks header precision and layout without validating the entropy stream.
     pub fn can_index_progressive(&mut self) -> Result<bool, DecodeErrors> {
         self.read_index_headers()?;
-        if !self.is_progressive || self.is_arithmetic || self.is_dnl_image() {
+        if !self.is_progressive
+            || self.is_arithmetic
+            || self.is_dnl_image()
+            || self.info.pixel_density != 8
+        {
             return Ok(false);
         }
         if let Some(scale) = self.options.jpeg_get_scale() {
@@ -45,8 +49,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Boundaries start eight strips apart and thin as the budget fills.
     /// Zero permits replay from the scan starts only.
     ///
-    /// Returns `Ok(None)` for sequential, arithmetic, DNL and reduced layouts
-    /// requiring full planes. Arithmetic headers require the `arith` feature.
+    /// Returns `Ok(None)` for sequential, arithmetic, 12-bit, DNL and reduced
+    /// layouts requiring full planes. Arithmetic headers require the `arith` feature.
     /// Check [Self::can_index_progressive] first to keep unsupported sources.
     pub fn into_progressive_index(
         mut self, checkpoint_budget: usize,
@@ -60,7 +64,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             c.progressive_bits.fill(-1);
         }
         self.validated_first_scan()?;
-        self.scanline_output_complete().start()?;
+        let skip_metadata = self.skip_indexed_trailer_metadata;
+        self.scanline_output_complete().start_inner(skip_metadata)?;
         let scale = self.options.jpeg_get_scale();
         let side = scale.map_or(DCT_BLOCK_SIZE, |s| {
             DCT_BLOCK_SIZE * s.numerator() / s.denominator()

@@ -803,6 +803,10 @@ where
     /// starts the session lazily. Reduced sequential multi-scan output indexes
     /// through EOI during preflight and can suspend while indexing growing input.
     pub fn start(&mut self) -> Result<ScanlineStatus, DecodeErrors> {
+        self.start_inner(false)
+    }
+
+    fn start_inner(&mut self, skip_trailer_metadata: bool) -> Result<ScanlineStatus, DecodeErrors> {
         if self.decoder.scanline_state.phase == ScanlinePhase::Complete {
             return Ok(ScanlineStatus::Complete);
         }
@@ -833,7 +837,7 @@ where
                     };
                     let truncated = self.decoder.scanline_state.finite
                         && !self.decoder.options.strict_mode();
-                    match index.index_remaining(self.decoder, truncated) {
+                    match index.index_remaining(self.decoder, truncated, skip_trailer_metadata) {
                         Ok(()) => {
                             self.decoder.progressive_mcus_buffer = Default::default();
                             self.decoder.scanline_state.indexed = Some(index);
@@ -3428,6 +3432,17 @@ where
             }
         }
         Ok(colorspace)
+    }
+
+    pub(crate) fn skip_indexed_marker_body(&mut self) -> Result<(), DecodeErrors> {
+        self.check_cancelled()?;
+        let len = crate::headers::marker_body_len(&mut self.stream)?;
+        if len > 0 {
+            // A seek past EOF can succeed. Check the last payload byte.
+            self.stream.skip(len - 1)?;
+            self.stream.read_u8_err()?;
+        }
+        Ok(())
     }
 
     // Read a length-prefixed marker payload and discard its body. Shared by

@@ -923,14 +923,109 @@ fn cancelled_checkpoint_strip_is_replayed() {
 fn strict_progressive_index_rechecks_cached_first_scan() {
     let mut data = RESTART.to_vec();
     let sos = data.windows(2).position(|b| b == [255, 218]).unwrap();
-    // An initial DC scan cannot refine an earlier scan.
-    data[sos + 13] = 0x10;
+    // Refine a nonexistent DC scan but keep Al=1 for the later refinement.
+    data[sos + 13] = 0x21;
     let mut decoder = JpegDecoder::new(ZCursor::new(data));
     decoder.decode_headers().unwrap();
     assert!(matches!(
         decoder.into_progressive_index(65536),
         Err(zune_jpeg::errors::DecodeErrors::SosError(_))
     ));
+}
+
+#[test]
+fn progressive_index_rejects_invalid_huffman_selectors_before_reading_rows() {
+    let mut dc = GRAY.to_vec();
+    assert_eq!(dc[138], 0);
+    dc[138] = 0x40;
+    let mut ac = GRAY.to_vec();
+    let second = ac
+        .windows(2)
+        .enumerate()
+        .filter(|(_, b)| *b == [255, 218])
+        .nth(1)
+        .unwrap()
+        .0;
+    ac[second + 6] = 0x04;
+
+    for cached in [false, true] {
+        let open = |data| {
+            let mut decoder = JpegDecoder::new(ZCursor::new(data));
+            if cached {
+                decoder.decode_headers().unwrap();
+            }
+            decoder.into_progressive_index(65536)
+        };
+        let mut valid = open(GRAY).unwrap().unwrap();
+        let mut row = vec![0; valid.output_row_bytes()];
+        valid.read_rows(valid.dimensions().1 - 1, &mut row).unwrap();
+        assert!(valid.checkpoint_bytes() > 0);
+        assert_eq!(valid.eoi_offset(), Some(GRAY.len()));
+
+        for damaged in [&dc, &ac] {
+            assert!(matches!(
+                open(damaged),
+                Err(zune_jpeg::errors::DecodeErrors::SosError(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn skipped_progressive_trailers_preserve_pixels_metadata_and_extent() {
+    fn open(data: &[u8]) -> JpegDecoder<ZCursor<&[u8]>> {
+        let mut decoder = JpegDecoder::new(ZCursor::new(data));
+        decoder.set_skip_indexed_trailer_metadata(true);
+        decoder
+    }
+
+    let (reference, _) = progressive_reference(RESTART, DecoderOptions::default());
+    let retained = |data: &[u8]| {
+        let mut index = open(data).into_progressive_index(65536).unwrap().unwrap();
+        let mut pixels = vec![0; reference.len()];
+        index.read_rows(0, &mut pixels).unwrap();
+        assert_eq!(pixels, reference);
+        assert_eq!(index.eoi_offset(), Some(data.len()));
+        index.release_workspace();
+        index.retained_bytes()
+    };
+    let plain = retained(RESTART);
+    let mut image = RESTART[..RESTART.len() - 2].to_vec();
+    let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+    icc.resize(48 * 1024, 0x5a);
+    image.extend([255, 226]);
+    image.extend(((icc.len() + 2) as u16).to_be_bytes());
+    image.extend(icc);
+    image.extend(b"\xff\xee\0\x07Adobe\xff\xd9");
+    assert_eq!(retained(&image), plain);
+    assert!(open(&image[..image.len() - 3])
+        .into_progressive_index(65536)
+        .is_err());
+    assert!(open(&image).scanline_output_complete().start().is_err());
+    assert!(JpegDecoder::new(ZCursor::new(&image))
+        .into_progressive_index(65536)
+        .is_err());
+
+    let dht = RESTART.windows(2).rposition(|b| b == [255, 196]).unwrap();
+    for at in [2, dht] {
+        let mut with_exif = RESTART.to_vec();
+        with_exif.splice(at..at, *b"\xff\xe1\0\x0cExif\0\0data");
+        assert!(retained(&with_exif) > plain);
+    }
+
+    // The same APP14 before a later SOS must still be parsed.
+    let last = RESTART.windows(2).rposition(|b| b == [255, 218]).unwrap();
+    let mut between = RESTART.to_vec();
+    between.splice(last..last, *b"\xff\xee\0\x07Adobe");
+    assert!(open(&between).into_progressive_index(65536).is_err());
+
+    let end = image.len() - 2;
+    for segment in [&[255, 0xfe, 0, 1][..], &[255, 0xc4, 0, 3, 0]] {
+        let mut broken = image[..end].to_vec();
+        broken.extend(segment);
+        broken.extend([255, 217]);
+        assert!(open(&broken).into_progressive_index(65536).is_err());
+    }
 }
 
 #[test]

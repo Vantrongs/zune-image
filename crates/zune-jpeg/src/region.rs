@@ -202,7 +202,7 @@ impl<'a> StripeSink<'a> {
 }
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
-    /// Skip APP and COM payloads after the entropy scan during indexed decoding.
+    /// Skip APP and COM payloads after the last entropy scan during indexed decoding.
     /// By default, indexed readers parse and retain trailer metadata. When enabled,
     /// they validate the framing of these segments through EOI. Coding-table
     /// markers, pre-scan metadata, and sequential decoding use the usual parsers.

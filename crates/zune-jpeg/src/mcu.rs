@@ -1499,14 +1499,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let mut parsed_header = false;
                 let result = self.advance_to_next_sos(marker, stream, true, |decoder, marker| {
                     if skip_metadata && matches!(marker, Marker::APP(_) | Marker::COM) {
-                        decoder.check_cancelled()?;
-                        let len = crate::headers::marker_body_len(&mut decoder.stream)?;
-                        if len > 0 {
-                            // A seek past EOF can succeed. Check the last payload byte.
-                            decoder.stream.skip(len - 1)?;
-                            decoder.stream.read_u8_err()?;
-                        }
-                        return Ok(());
+                        return decoder.skip_indexed_marker_body();
                     }
                     parsed_header = true;
                     decoder.parse_marker_inner(marker)

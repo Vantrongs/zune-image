@@ -604,13 +604,18 @@ fn progressive_retention_matches_live_allocations() {
     let data = image.as_slice();
     for scale in [JpegScale::Full, JpegScale::Half] {
         let opts = DecoderOptions::default().jpeg_set_scale(scale);
+        let open = |budget| {
+            let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), opts);
+            decoder.decode().unwrap();
+            let metadata = decoder.metadata_bytes();
+            (decoder.into_progressive_index(budget).unwrap().unwrap(), metadata)
+        };
+        let without_checkpoints = open(0).0.workspace_bytes().unwrap();
         let mut row = [0; 256 * 3];
         LIVE.set(0);
         PEAK.set(0);
         COUNTING.set(true);
-        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), opts);
-        decoder.decode().unwrap();
-        let mut index = decoder.into_progressive_index(65536).unwrap().unwrap();
+        let (mut index, metadata) = open(65536);
         let base = index.retained_bytes();
         let bound = index.workspace_bytes().unwrap();
         assert_eq!(base, LIVE.get() as usize);
@@ -619,7 +624,9 @@ fn progressive_retention_matches_live_allocations() {
             .read_rows(index.dimensions().1 - 1, &mut row[..stride])
             .unwrap();
         assert_eq!(index.retained_bytes(), LIVE.get() as usize);
-        assert!(index.retained_bytes() <= bound);
+        assert!(index.checkpoint_bytes() > 0);
+        assert_eq!(bound, without_checkpoints + index.checkpoint_bytes());
+        assert!(index.retained_bytes() - metadata <= bound);
         index.release_workspace();
         assert_eq!(index.retained_bytes(), LIVE.get() as usize);
         assert_eq!(index.retained_bytes(), base + index.checkpoint_bytes());

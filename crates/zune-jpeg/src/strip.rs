@@ -268,6 +268,19 @@ impl StripDecoder {
         }
         let sos = decoder.capture_sos_params();
         for &k in &sos.z_order[..usize::from(sos.num_scans)] {
+            if decoder.is_progressive && !decoder.is_arithmetic && decoder.options.strict_mode() {
+                // DC refinement reads a raw bit. All other scans use one Huffman selector.
+                let invalid = if sos.spec_start == 0 {
+                    sos.succ_high == 0 && sos.dc_huff_tables[k] >= MAX_COMPONENTS
+                } else {
+                    sos.ac_huff_tables[k] >= MAX_COMPONENTS
+                };
+                if invalid {
+                    return Err(DecodeErrors::SosError(
+                        "Invalid progressive Huffman table selector".into(),
+                    ));
+                }
+            }
             if !decoder.is_progressive && self.seen[k] {
                 return Err(DecodeErrors::FormatStatic(
                     "Repeated sequential component scan",
@@ -306,9 +319,10 @@ impl StripDecoder {
     }
 
     pub(crate) fn index_remaining<T: ZByteReaderTrait>(
-        &mut self, decoder: &mut JpegDecoder<T>, allow_truncated: bool
+        &mut self, decoder: &mut JpegDecoder<T>, allow_truncated: bool, skip_trailer_metadata: bool,
     ) -> Result<(), DecodeErrors> {
         decoder.stream.set_position(self.resume)?;
+        let mut deferred_metadata = None;
         let strict = decoder.options.strict_mode();
         loop {
             let pending_sequential = !decoder.is_progressive
@@ -355,7 +369,25 @@ impl StripDecoder {
                     }
                     break;
                 }
-                Marker::SOS => parse_sos(decoder).and_then(|()| self.add_scan(decoder)),
+                Marker::APP(_) | Marker::COM if skip_trailer_metadata => {
+                    deferred_metadata.get_or_insert(self.resume);
+                    decoder.skip_indexed_marker_body()
+                }
+                Marker::SOS => {
+                    // Only EOI confirms a trailer. Replay inter-scan metadata
+                    // from its first marker without applying coding tables twice.
+                    if let Some(start) = deferred_metadata.take() {
+                        decoder.stream.set_position(start)?;
+                        loop {
+                            match crate::mcu_prog::read_marker(&mut decoder.stream, strict)? {
+                                Marker::SOS => break,
+                                m @ (Marker::APP(_) | Marker::COM) => decoder.parse_marker_inner(m)?,
+                                _ => decoder.skip_indexed_marker_body()?,
+                            }
+                        }
+                    }
+                    parse_sos(decoder).and_then(|()| self.add_scan(decoder))
+                }
                 Marker::DHT => {
                     self.tables_changed = true;
                     decoder.parse_marker_inner(marker)

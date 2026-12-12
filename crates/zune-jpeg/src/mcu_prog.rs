@@ -933,7 +933,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     ) -> Result<(), DecodeErrors> {
         let (mcu_width, mcu_height) = self.get_non_interleaved_dimensions(k);
         let (base, end) = rows.bounds(self.components[k].vertical_sample, mcu_height);
-        let dc_pos = self.components[k].dc_huff_table % MAX_COMPONENTS;
+        let dc_pos = self.components[k].dc_huff_table;
         let width_stride = self.components[k].width_stride / 8;
         let (resume_row, resume_col) = resume_position.unwrap_or((0, 0));
 
