@@ -53,6 +53,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             .all(|c| h % c.horizontal_sample == 0 && v % c.vertical_sample == 0))
     }
 
+    /// Check whether the headers allow a progressive index with at least one
+    /// checkpoint boundary. Short images can still use [Self::into_progressive_index].
+    /// Whether a checkpoint fits the budget also depends on the scan count.
+    /// See [ProgressiveStripIndex::max_checkpoint_bytes] after construction.
+    pub fn can_checkpoint_progressive(&mut self) -> Result<bool, DecodeErrors> {
+        if !self.can_index_progressive()? {
+            return Ok(false);
+        }
+        let (_, v) = self.scanline_sampling().unwrap();
+        let strips = usize::from(self.height()).div_ceil(DCT_BLOCK_SIZE * v);
+        Ok(StripCheckpoints::boundary_count(strips) != 0)
+    }
+
     /// Build a strict progressive row reader. The budget limits additional
     /// checkpoint storage, excluding the fixed directory and working buffers.
     /// Boundaries start eight strips apart and thin as the budget fills.
@@ -132,6 +145,13 @@ impl<T: ZByteReaderTrait> ProgressiveStripIndex<T> {
         self.history.bytes()
     }
 
+    /// Maximum checkpoint storage in bytes for this image and budget, excluding
+    /// the fixed directory. Zero means no checkpoint can be stored.
+    #[must_use]
+    pub fn max_checkpoint_bytes(&self) -> usize {
+        self.history.max_bytes()
+    }
+
     /// Decoder-owned heap bytes including metadata, tables, checkpoints and
     /// live workspace. Excludes the inline value, reader, cancellation callback
     /// and allocator overhead.
@@ -170,7 +190,7 @@ impl<T: ZByteReaderTrait> ProgressiveStripIndex<T> {
         self.decoder
             .scanline_workspace_bytes()?
             .checked_add(self.history.directory_bytes())?
-            .checked_add(self.history.max_bytes())
+            .checked_add(self.max_checkpoint_bytes())
     }
 
     /// Release coefficient, upsampling, staging and reduced output planes.
@@ -192,6 +212,23 @@ impl<T: ZByteReaderTrait> ProgressiveStripIndex<T> {
     /// Fill whole packed rows beginning at `first` in output coordinates.
     /// On error discard the destination. A retry uses only committed strips.
     pub fn read_rows(&mut self, first: usize, output: &mut [u8]) -> Result<(), DecodeErrors> {
+        self.read_rows_inner(first, output, None)
+    }
+
+    /// Like [Self::read_rows], with an additional borrowed cancellation check
+    /// before decoding and at strip boundaries, including while skipping rows.
+    /// Cancellation leaves committed checkpoints available for a retry.
+    pub fn read_rows_with_poll(
+        &mut self, first: usize, output: &mut [u8], is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), DecodeErrors> {
+        self.read_rows_inner(first, output, Some(is_cancelled))
+    }
+
+    // Inline through read_forward so read_rows has no optional poll branch per strip.
+    #[inline(always)]
+    fn read_rows_inner(
+        &mut self, first: usize, output: &mut [u8], poll: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), DecodeErrors> {
         let stride = self.output_row_bytes();
         let height = self.dimensions().1;
         if stride == 0
@@ -202,8 +239,7 @@ impl<T: ZByteReaderTrait> ProgressiveStripIndex<T> {
         {
             return Err(DecodeErrors::FormatStatic("Invalid progressive row range"));
         }
-        self.seek(first);
-        let result = self.read_forward(first, output, stride);
+        let result = self.read_forward(first, output, stride, poll);
         if result.is_err() {
             self.decoder.eoi_offset = None;
             self.release_workspace();
@@ -238,12 +274,21 @@ impl<T: ZByteReaderTrait> ProgressiveStripIndex<T> {
         }
     }
 
+    #[inline(always)]
     fn read_forward(
-        &mut self, first: usize, mut output: &mut [u8], stride: usize,
+        &mut self, first: usize, mut output: &mut [u8], stride: usize, poll: Option<&dyn Fn() -> bool>,
     ) -> Result<(), DecodeErrors> {
+        let check_cancelled = |decoder: &JpegDecoder<T>| {
+            decoder.check_cancelled()?;
+            if poll.is_some_and(|f| f()) {
+                return Err(DecodeErrors::Cancelled);
+            }
+            Ok(())
+        };
+        check_cancelled(&self.decoder)?;
+        self.seek(first);
         let mut session = self.decoder.scanline_output_complete();
         while !output.is_empty() {
-            session.decoder.check_cancelled()?;
             let before = session.decoder.scanline_state.next_mcu_stripe;
             let skip = first.saturating_sub(session.output_scanline());
             let status = if skip > 0 {
@@ -263,7 +308,7 @@ impl<T: ZByteReaderTrait> ProgressiveStripIndex<T> {
             if next == before {
                 continue;
             }
-            d.check_cancelled()?;
+            check_cancelled(d)?;
             if next == d.mcu_y {
                 continue;
             }

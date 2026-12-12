@@ -1081,6 +1081,7 @@ fn progressive_index_fractional_sampling_depends_on_output() {
         DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma);
     decoder.set_options(luma);
     assert!(decoder.can_index_progressive().unwrap());
+    assert!(!decoder.can_checkpoint_progressive().unwrap());
     let mut index = decoder.into_progressive_index(0).unwrap().unwrap();
     let expected = JpegDecoder::new_with_options(ZCursor::new(data), luma)
         .decode()
@@ -1117,6 +1118,102 @@ fn unsupported_progressive_indexes() {
 }
 
 #[test]
+fn progressive_checkpoint_capacity_at_first_boundary() {
+    // Four DC bit planes, one zero bit per block per scan. Grayscale uses
+    // one block per strip even with the declared 2x2 sampling factors.
+    let control = include_bytes!("images/progressive-dc-control.jpg");
+    let dri = control.windows(2).position(|b| b == [255, 221]).unwrap();
+    let sof = control.windows(2).position(|b| b == [255, 194]).unwrap();
+    for height in [64, 65] {
+        let mut data = control[..dri].to_vec();
+        data[sof + 5..sof + 9].copy_from_slice(&[0, height, 0, 8]);
+        data[sof + 11] = 0x22;
+        for precision in [3, 0x32, 0x21, 0x10] {
+            data.extend([255, 218, 0, 8, 1, 1, 0, 0, 0, precision, 0]);
+            if height == 65 {
+                data.push(0x7f);
+            }
+        }
+        data.extend([255, 217]);
+        let open = |budget| {
+            let mut decoder = JpegDecoder::new(ZCursor::new(&data));
+            assert_eq!(decoder.can_checkpoint_progressive().unwrap(), height == 65);
+            decoder.into_progressive_index(budget).unwrap().unwrap()
+        };
+        let mut index = open(usize::MAX);
+        assert_eq!(index.checkpoint_bytes(), 0);
+        let capacity = index.max_checkpoint_bytes();
+        assert_eq!(capacity > 0, height == 65);
+        let mut row = vec![0; index.output_row_bytes()];
+        index.read_rows(usize::from(height) - 1, &mut row).unwrap();
+        assert_eq!(index.checkpoint_bytes(), capacity);
+        if height == 65 {
+            assert_eq!(open(capacity - 1).max_checkpoint_bytes(), 0);
+            assert_eq!(open(capacity).max_checkpoint_bytes(), capacity);
+        }
+    }
+}
+
+fn gray_index(budget: usize) -> zune_jpeg::ProgressiveStripIndex<ZCursor<&'static [u8]>> {
+    JpegDecoder::new(ZCursor::new(GRAY))
+        .into_progressive_index(budget)
+        .unwrap()
+        .unwrap()
+}
+
+fn gray_checkpoint_bytes(row: &mut [u8]) -> usize {
+    let mut probe = gray_index(usize::MAX);
+    probe.read_rows(63, row).unwrap();
+    let one = probe.checkpoint_bytes();
+    assert!(one > 0);
+    one
+}
+
+#[test]
+fn borrowed_poll_cancels_cold_seek_and_rewind_before_thinned_checkpoint() {
+    use core::cell::Cell;
+    use zune_jpeg::errors::DecodeErrors;
+
+    let options = DecoderOptions::default().set_strict_mode(true);
+    let (reference, stride) = progressive_reference(GRAY, options);
+    let mut row = vec![0; stride];
+    let one = gray_checkpoint_bytes(&mut row);
+    let mut index = gray_index(one);
+    // The cold seek commits strip 8 before cancellation. Retrying to the
+    // bottom moves the only slot to strip 64, so row 310 must replay from 0.
+    for (target, saved) in [(674, 64), (310, 512)] {
+        row.fill(0xcd);
+        let polls = Cell::new(0);
+        let cancel = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 10
+        };
+        assert!(matches!(
+            index.read_rows_with_poll(target, &mut row, &cancel),
+            Err(DecodeErrors::Cancelled)
+        ));
+        assert!(row.iter().all(|&b| b == 0xcd));
+        assert_eq!(index.eoi_offset(), None);
+        assert_eq!(index.checkpoint_bytes(), one);
+
+        // Reading at the saved boundary must take just one strip.
+        polls.set(0);
+        index.read_rows_with_poll(saved, &mut row, &cancel).unwrap();
+        assert_eq!(polls.get(), 2);
+        assert_eq!(row, reference[saved * stride..(saved + 1) * stride]);
+        index
+            .read_rows_with_poll(target, &mut row, &|| false)
+            .unwrap();
+        assert_eq!(row, reference[target * stride..(target + 1) * stride]);
+    }
+    index.set_cancel(|| true);
+    assert!(matches!(
+        index.read_rows_with_poll(0, &mut row, &|| false),
+        Err(DecodeErrors::Cancelled)
+    ));
+}
+
+#[test]
 fn tight_budget_thins_old_boundaries_and_continues_recording() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1124,20 +1221,12 @@ fn tight_budget_thins_old_boundaries_and_continues_recording() {
     };
     let options = DecoderOptions::default().set_strict_mode(true);
     let (reference, stride) = progressive_reference(GRAY, options);
-    let open = |budget| {
-        JpegDecoder::new_with_options(ZCursor::new(GRAY), options)
-            .into_progressive_index(budget)
-            .unwrap()
-            .unwrap()
-    };
     let mut row = vec![0; stride];
-    let mut probe = open(usize::MAX);
-    probe.read_rows(63, &mut row).unwrap();
-    let one = probe.checkpoint_bytes();
-    assert!(one > 0);
+    let one = gray_checkpoint_bytes(&mut row);
     for slots in [0, 1, 2, 3] {
         let budget = slots * one + one / 2;
-        let mut index = open(budget);
+        let mut index = gray_index(budget);
+        assert_eq!(index.max_checkpoint_bytes(), slots * one);
         let polls = Arc::new(AtomicUsize::new(0));
         let check = Arc::clone(&polls);
         index.set_cancel(move || {

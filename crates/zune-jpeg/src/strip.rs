@@ -158,15 +158,20 @@ pub(crate) struct StripCheckpoints {
 }
 
 impl StripCheckpoints {
+    const INITIAL_SPACING: usize = 8;
+
+    pub(crate) fn boundary_count(strips: usize) -> usize {
+        (strips - 1) / Self::INITIAL_SPACING
+    }
+
     pub(crate) fn new(index: &StripDecoder, strips: usize, budget: usize) -> Self {
-        const INITIAL_SPACING: usize = 8;
         let starts = index.scans.iter().map(|s| s.cursor.position).collect();
         let bytes = index.scans.len() * core::mem::size_of::<ScanCursor>();
         Self {
             starts,
             cursors: Vec::new(),
-            spacing: INITIAL_SPACING,
-            limit: (budget / bytes).min((strips - 1) / INITIAL_SPACING),
+            spacing: Self::INITIAL_SPACING,
+            limit: (budget / bytes).min(Self::boundary_count(strips)),
         }
     }
 
