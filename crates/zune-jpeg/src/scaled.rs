@@ -25,9 +25,10 @@ use crate::worker::color_convert;
 use crate::{JpegDecoder, JpegScale};
 
 pub(crate) struct ScaledDecodeState {
-    scale:    JpegScale,
-    output:   ScaledOutput,
-    complete: bool
+    scale: JpegScale,
+    output: ScaledOutput,
+    complete: bool,
+    eoi_offset: Option<usize>,
 }
 
 impl<T: ZByteReaderTrait> JpegDecoder<T> {
@@ -84,6 +85,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.decode_headers()?;
             return self.decode_full_into(output);
         }
+        self.eoi_offset = None;
         self.pixels_decoded = 0;
         self.pixels_decoded_full = false;
         self.progressive_displayed_scans = 0;
@@ -103,7 +105,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 Box::new(ScaledDecodeState {
                     scale,
                     output: ScaledOutput::new(self, scale, false)?,
-                    complete: false
+                    complete: false,
+                    eoi_offset: None,
                 })
             }
         };
@@ -113,6 +116,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 self.decode_mcu_output_with_success_cleanup(&mut McuDecodeOutput::Scaled(
                     &mut state.output
                 ))?;
+                state.eoi_offset = self.eoi_offset.take();
                 state.complete = true;
             }
             state.output.pack(
@@ -125,6 +129,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.pixels_decoded = 0;
         self.pixels_decoded_full = false;
         self.progressive_displayed_scans = 0;
+        if result.is_ok() {
+            self.eoi_offset = state.eoi_offset;
+        }
         self.scaled_output = Some(state);
         result
     }

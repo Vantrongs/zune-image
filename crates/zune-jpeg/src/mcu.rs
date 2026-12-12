@@ -719,7 +719,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             if !all_components_in_first_scan && !*stream.seen_eoi() {
                 match get_marker(&mut self.stream, &mut stream, self.options.strict_mode()) {
                     Ok(Marker::EOI) => {
-                        self.eoi_offset = Some(self.stream_position()?);
                         *stream.seen_eoi() = true;
                         break;
                     }
@@ -829,7 +828,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             match marker {
                 Ok(Marker::EOI) => {
                     self.reassemble_extended_xmp();
-                    self.eoi_offset = Some(self.stream_position()?);
                     *stream.seen_eoi() = true;
                     trace!("Found EOI marker");
                 }
@@ -910,6 +908,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
+        if *stream.seen_eoi() {
+            self.eoi_offset = Some(self.stream_position()?);
+        }
         trace!("Finished decoding image");
 
         output.mark_source_complete();
@@ -1415,7 +1416,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 // so let's just ensure if we ever see EOI, we never read past that
                 // ever.
                 // https://github.com/google/libultrahdr
-                self.eoi_offset = Some(self.stream_position()?);
                 *stream.seen_eoi() = true;
             } else if let Marker::RST(_) = m {
                 // Only consume_due_restart may reset an interval. Read-ahead
@@ -1484,10 +1484,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         &mut self, marker: Marker, stream: &mut B,
     ) -> Result<(), DecodeErrors> {
         match marker {
-            Marker::EOI => {
-                self.eoi_offset = Some(self.stream_position()?);
-                Ok(())
-            }
+            Marker::EOI => {}
             marker @ (Marker::DAC
             | Marker::DHT
             | Marker::DQT
@@ -1524,12 +1521,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                     self.release_indexed_header_storage();
                     setup_component_params(self)?;
                 }
-                result.map(|_| ())
+                result?;
             }
-            _ => Err(DecodeErrors::FormatStatic(
-                "Expected end of indexed JPEG scan"
-            ))
+            _ => {
+                return Err(DecodeErrors::FormatStatic(
+                    "Expected end of indexed JPEG scan",
+                ))
+            }
         }
+        self.eoi_offset = Some(self.stream_position()?);
+        Ok(())
     }
 
     /// Scan for the next SOS marker, parsing setup markers along the way.
@@ -1618,7 +1619,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 }
                 Marker::EOI => {
                     self.reassemble_extended_xmp();
-                    self.eoi_offset = Some(self.stream_position()?);
                     *stream.seen_eoi() = true;
                     trace!("Found EOI marker");
                     return Ok(InterScanEnd::Eoi);

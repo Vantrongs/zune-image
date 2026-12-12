@@ -453,16 +453,17 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             }
         }
 
-        if marker == Marker::EOI {
-            self.eoi_offset = Some(self.stream_position()?);
-        }
         if marker == Marker::EOI && self.options.strict_mode()
             && self.components.iter().any(|component| !component.progressive_dc_seen)
         {
             return Err(DecodeErrors::FormatStatic("Missing initial progressive DC scan"));
         }
         self.reassemble_extended_xmp();
-        self.finish_progressive_decoding(block, output, upsampler_scratch)
+        self.finish_progressive_decoding(block, output, upsampler_scratch)?;
+        if marker == Marker::EOI {
+            self.eoi_offset = Some(self.stream_position()?);
+        }
+        Ok(())
     }
 
     fn infer_progressive_scan_eof<B: BitStream>(&mut self, stream: &mut B) -> Result<bool, DecodeErrors> {

@@ -1265,9 +1265,11 @@ where
 
         if let Some(index) = &mut self.decoder.scanline_state.indexed {
             index.commit();
+            if requested_stripe + 1 == self.decoder.mcu_y {
+                self.decoder.eoi_offset = index.eoi_offset;
+            }
         }
-        let remaining = self.known_output_height()?
-            .saturating_sub(self.decoder.scanline_state.output_scanline);
+        let remaining = height.saturating_sub(first);
         let rows_written = rows_written.min(remaining);
         self.decoder.scanline_state.next_mcu_stripe += 1;
         self.decoder.scanline_state.source_complete |= source_complete;
@@ -2000,7 +2002,8 @@ impl<T> JpegDecoder<T>
 where
     T: ZByteReaderTrait
 {
-    /// Byte offset immediately following the decoded EOI marker.
+    /// Byte offset immediately following the decoded EOI marker for the current decode.
+    /// Preflight alone does not validate the entropy or publish an offset.
     pub const fn eoi_offset(&self) -> Option<usize> {
         self.eoi_offset
     }
@@ -2777,7 +2780,7 @@ where
             self.raw_pull_state = RawPullState::default();
         }
         if self.raw_pull_state.owner == RawPullOwner::None {
-            self.clear_scan_checkpoints();
+            self.reset_scan_sequence();
         }
         let previous_incremental_mode = self.incremental_mode;
         self.incremental_mode = true;
@@ -2915,7 +2918,7 @@ where
             self.abort_scanline_sequence();
         }
         if !self.scanline_state.started {
-            self.clear_scan_checkpoints();
+            self.reset_scan_sequence();
         }
         let previous_incremental_mode = self.incremental_mode;
         self.scanline_state.finite = finite;
@@ -3170,7 +3173,7 @@ where
         self.abort_scaled_sequence();
         self.abort_raw_pull_sequence();
         self.abort_scanline_sequence();
-        self.clear_scan_checkpoints();
+        self.reset_scan_sequence();
         self.options = options;
         self.coeff = 1;
         self.pixels_decoded = 0;
@@ -3923,6 +3926,7 @@ where
             todo:            usize,
             dc_predictions:  [(i32, i32); MAX_COMPONENTS]
         }
+        self.eoi_offset = None;
         let scan_plan = self.scan_state.as_deref().map(|state| ScanPlan {
             scan_start_position:   state.scan_start_position,
             scan_start_height:     state.scan_start_height,
@@ -4150,6 +4154,7 @@ where
     }
 
     pub(crate) fn decode_full_into(&mut self, out: &mut [u8]) -> Result<(), DecodeErrors> {
+        self.eoi_offset = None;
         self.abort_scaled_sequence();
         self.abort_raw_pull_sequence();
         self.abort_scanline_sequence();
@@ -4260,6 +4265,11 @@ where
         }
     }
 
+    fn reset_scan_sequence(&mut self) {
+        self.eoi_offset = None;
+        self.clear_scan_checkpoints();
+    }
+
     pub(crate) fn clear_scan_checkpoints(&mut self) {
         if let Some(state) = self.scan_state.as_deref_mut() {
             state.scan_checkpoint = None;
@@ -4273,7 +4283,7 @@ where
             return;
         }
         self.raw_pull_state = RawPullState::default();
-        self.clear_scan_checkpoints();
+        self.reset_scan_sequence();
     }
 
     pub(crate) fn abort_scanline_sequence(&mut self) {
@@ -4281,7 +4291,7 @@ where
             return;
         }
         self.scanline_state = ScanlineState::default();
-        self.clear_scan_checkpoints();
+        self.reset_scan_sequence();
     }
 
     fn raw_component_ids(&self) -> Option<Vec<u8>> {

@@ -436,7 +436,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         } else {
             Index::Restarts(Offsets::Small(Vec::new()))
         };
-        self.eoi_offset = None;
         Ok(Some(RegionDecoder {
             decoder: self,
             index,

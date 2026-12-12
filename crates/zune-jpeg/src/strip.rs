@@ -132,6 +132,7 @@ pub(crate) struct StripDecoder {
     #[allow(clippy::vec_box)]
     tables: Vec<Box<EntropyTables>>,
     end: usize,
+    pub(crate) eoi_offset: Option<usize>,
     blocks: [Vec<i16>; MAX_COMPONENTS],
 }
 
@@ -155,6 +156,7 @@ impl StripDecoder {
             tables_changed: true,
             inter_scan_markers: 0,
             end: 0,
+            eoi_offset: None,
             truncated: false,
             terminated: false,
             resume: decoder.stream_position()?,
@@ -256,7 +258,7 @@ impl StripDecoder {
             }
             let result = match marker {
                 Marker::EOI => {
-                    decoder.eoi_offset = Some(decoder.stream_position()?);
+                    self.eoi_offset = Some(decoder.stream_position()?);
                     break;
                 }
                 Marker::SOS if final_scan => {
@@ -329,6 +331,9 @@ impl StripDecoder {
     pub(crate) fn commit(&mut self) {
         for scan in &mut self.scans {
             scan.cursor = scan.pending.take().unwrap();
+            if scan.cursor.stopped {
+                self.eoi_offset = None;
+            }
             #[cfg(feature = "arith")]
             if let Some(contexts) = &mut scan.arithmetic {
                 contexts.swap(0, 1);

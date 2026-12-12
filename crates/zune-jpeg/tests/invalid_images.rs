@@ -496,12 +496,14 @@ fn scan_cut_short_by_eoi() {
 }
 
 fn assert_strict_completion(data: &[u8], complete: bool) {
-    let packed = strict_decoder(data).decode();
+    let mut decoder = strict_decoder(data);
+    let packed = decoder.decode();
     let raw = strict_raw_rows(data);
     if complete {
         packed.unwrap();
         assert_eq!(raw.unwrap(), RawImcuRowStatus::Complete);
     } else {
+        assert_eq!(decoder.eoi_offset(), None);
         assert!(matches!(packed, Err(DecodeErrors::FormatStatic(_))), "{:?}", packed.err());
         assert!(matches!(raw, Err(DecodeErrors::FormatStatic(_))), "{raw:?}");
     }
@@ -1021,6 +1023,61 @@ fn first_progressive_scan_must_end_at_its_marker() {
         let mut rows = decoder.scanline_output_complete();
         rows.start().unwrap();
         assert_eq!(rows.finish().is_ok(), valid);
+    }
+}
+
+#[test]
+fn eoi_offset_waits_for_the_last_valid_stripe() {
+    let mut image = four_mcus(
+        progression(3, &[(&[1, 2, 3], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]),
+        &[3, 1],
+        0,
+    );
+    let mut decoder = strict_decoder(&image);
+    decoder.scanline_output_complete().start().unwrap();
+    assert_eq!(decoder.eoi_offset(), None);
+    decoder
+        .scanline_output_complete()
+        .skip_scanlines(8)
+        .unwrap();
+    assert_eq!(decoder.eoi_offset(), None);
+    decoder.scanline_output_complete().finish().unwrap();
+    assert_eq!(decoder.eoi_offset(), Some(image.len()));
+
+    let first = scan_data(&image)[0].start;
+    image[first] = 0x80; // The DC table has no code starting with 1.
+    let mut decoder = strict_decoder(&image);
+    let mut lines = decoder.scanline_output_complete();
+    lines.start().unwrap();
+    let stride = lines.output_row_bytes().unwrap();
+    assert!(lines.read_scanlines(&mut vec![0; stride], stride).is_err());
+    drop(lines);
+    assert_eq!(decoder.eoi_offset(), None);
+}
+
+#[test]
+fn eoi_offset_is_scoped_to_the_current_decode() {
+    let image = one_mcu(&[(1, 1); 3], &[&[1, 2, 3]]);
+    let mut decoder = strict_decoder(&image);
+    decoder.decode().unwrap();
+    assert_eq!(decoder.eoi_offset(), Some(image.len()));
+    decoder.set_cancel(|| true);
+    assert!(matches!(decoder.decode(), Err(DecodeErrors::Cancelled)));
+    assert_eq!(decoder.eoi_offset(), None);
+    decoder.set_cancel(zune_jpeg::NeverCancel);
+    decoder.decode().unwrap();
+    assert_eq!(decoder.eoi_offset(), Some(image.len()));
+    decoder.set_options(DecoderOptions::default());
+    assert_eq!(decoder.eoi_offset(), None);
+    for scale in [JpegScale::Full, JpegScale::Half] {
+        let mut pixels = vec![0; decoder.scaled_output_buffer_size(scale).unwrap()];
+        decoder.decode_scaled_into(scale, &mut pixels).unwrap();
+        assert_eq!(decoder.eoi_offset(), Some(image.len()));
+        let short = decoder.decode_scaled_into(scale, &mut []);
+        assert!(matches!(short, Err(DecodeErrors::TooSmallOutput(..))));
+        assert_eq!(decoder.eoi_offset(), None);
+        decoder.decode_scaled_into(scale, &mut pixels).unwrap();
+        assert_eq!(decoder.eoi_offset(), Some(image.len()));
     }
 }
 
