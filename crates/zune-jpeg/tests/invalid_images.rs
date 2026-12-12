@@ -1171,6 +1171,74 @@ fn eoi_offset_is_scoped_to_the_current_decode() {
 }
 
 #[test]
+fn eoi_offset_cleared_on_short_raw_replay() {
+    let image = one_mcu(&[(1, 1)], &[&[1]]);
+    for strided in [false, true] {
+        let mut decoder = strict_decoder(&image);
+        decoder.decode_headers().unwrap();
+        let mut plane = [0; 64];
+        {
+            let mut raw = decoder.raw_output();
+            raw.decode_into_planes(&mut [&mut plane]).unwrap();
+            let short = if strided {
+                raw.decode_into_planes_strided(&mut [&mut plane[..63]], &[8])
+            } else {
+                raw.decode_into_planes(&mut [&mut plane[..63]])
+            };
+            assert!(matches!(short, Err(DecodeErrors::TooSmallOutput(64, 63))));
+        }
+        assert_eq!(decoder.eoi_offset(), None);
+        decoder.raw_output().decode_into_planes(&mut [&mut plane]).unwrap();
+        assert_eq!(decoder.eoi_offset(), Some(image.len()));
+    }
+}
+
+#[test]
+fn eoi_offset_survives_short_scaled_output_during_scanlines() {
+    let image = progression(1, &[(&[1], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]);
+    let mut decoder = strict_decoder(&image);
+    {
+        let mut lines = decoder.scanline_output_complete();
+        lines.start().unwrap();
+        let stride = lines.output_row_bytes().unwrap();
+        assert_eq!(
+            lines.read_scanlines(&mut vec![0; stride], stride).unwrap(),
+            ScanlineReadStatus::RowsProcessed { rows: 1 }
+        );
+    }
+    assert!(matches!(
+        decoder.decode_scaled_into(JpegScale::Half, &mut []),
+        Err(DecodeErrors::TooSmallOutput(..))
+    ));
+    assert_eq!(
+        decoder.scanline_output_complete().finish().unwrap(),
+        zune_jpeg::ScanlineStatus::Complete
+    );
+    assert_eq!(decoder.eoi_offset(), Some(image.len()));
+}
+
+#[test]
+fn eoi_offset_survives_short_scaled_output_during_raw_rows() {
+    let image = one_mcu(&[(1, 1)], &[&[1]]);
+    let mut decoder = strict_decoder(&image);
+    decoder.decode_headers().unwrap();
+    let mut plane = [0; 64];
+    assert!(matches!(
+        decoder.raw_output().decode_next_imcu_row(&mut [&mut plane], &[8]).unwrap(),
+        RawImcuRowStatus::RowReady { .. }
+    ));
+    assert!(matches!(
+        decoder.decode_scaled_into(JpegScale::Half, &mut []),
+        Err(DecodeErrors::TooSmallOutput(..))
+    ));
+    assert_eq!(
+        decoder.raw_output().decode_next_imcu_row(&mut [&mut plane], &[8]).unwrap(),
+        RawImcuRowStatus::Complete
+    );
+    assert_eq!(decoder.eoi_offset(), Some(image.len()));
+}
+
+#[test]
 fn eoi_offset_of_first_image() {
     for frame in [
         one_mcu(&[(1, 1)], &[&[1]]),

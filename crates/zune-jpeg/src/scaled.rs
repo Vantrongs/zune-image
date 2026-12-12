@@ -85,7 +85,11 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             self.decode_headers()?;
             return self.decode_full_into(output);
         }
-        self.eoi_offset = None;
+        // A short buffer leaves a row session resumable, even if its final
+        // stripe has already validated EOI.
+        if !self.has_active_row_output() {
+            self.eoi_offset = None;
+        }
         self.pixels_decoded = 0;
         self.pixels_decoded_full = false;
         self.progressive_displayed_scans = 0;

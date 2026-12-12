@@ -1733,6 +1733,28 @@ where
         Ok(())
     }
 
+    fn begin_whole_image(&mut self) -> Result<([PlaneInfo; MAX_COMPONENTS], usize), DecodeErrors> {
+        if self.decoder.raw_pull_state.phase == RawPullPhase::Complete {
+            self.decoder.eoi_offset = None;
+            self.decoder.raw_pull_state = RawPullState {
+                input_complete: self.decoder.raw_pull_state.input_complete,
+                ..RawPullState::default()
+            };
+        }
+        if self.decoder.is_dnl_image() {
+            return Err(DecodeErrors::FormatStatic(
+                "raw output does not support DNL images"
+            ));
+        }
+        let layout = self.layout().ok_or(DecodeErrors::FormatStatic(
+            "raw layout unavailable before headers are decoded"
+        ))?;
+        let count = self.num_components().ok_or(DecodeErrors::FormatStatic(
+            "raw components unavailable before headers are decoded"
+        ))?;
+        Ok((layout, count))
+    }
+
     /// Decode the complete image into DCT-block-padded component planes.
     /// This whole-image convenience method is not operationally
     /// equivalent to one call to `jpeg_read_raw_data`, which returns one iMCU
@@ -1777,17 +1799,7 @@ where
     /// [`DecodeErrors::Format`] for the wrong plane count, or an error from
     /// the underlying decode pipeline.
     pub fn decode_into_planes(&mut self, planes: &mut [&mut [u8]]) -> Result<(), DecodeErrors> {
-        if self.decoder.is_dnl_image() {
-            return Err(DecodeErrors::FormatStatic(
-                "raw output does not support DNL images"
-            ));
-        }
-        let layout = self.layout().ok_or(DecodeErrors::FormatStatic(
-            "raw layout unavailable before headers are decoded"
-        ))?;
-        let count = self.num_components().ok_or(DecodeErrors::FormatStatic(
-            "raw components unavailable before headers are decoded"
-        ))?;
+        let (layout, count) = self.begin_whole_image()?;
         if planes.len() != count {
             return Err(DecodeErrors::Format(format!(
                 "RawDecodeSession::decode_into_planes expected {count} plane buffer(s), got {}",
@@ -1857,17 +1869,7 @@ where
     pub fn decode_into_planes_strided(
         &mut self, planes: &mut [&mut [u8]], strides: &[usize]
     ) -> Result<(), DecodeErrors> {
-        if self.decoder.is_dnl_image() {
-            return Err(DecodeErrors::FormatStatic(
-                "raw output does not support DNL images"
-            ));
-        }
-        let layout = self.layout().ok_or(DecodeErrors::FormatStatic(
-            "raw layout unavailable before headers are decoded"
-        ))?;
-        let count = self.num_components().ok_or(DecodeErrors::FormatStatic(
-            "raw components unavailable before headers are decoded"
-        ))?;
+        let (layout, count) = self.begin_whole_image()?;
         if planes.len() != count || strides.len() != count {
             return Err(DecodeErrors::Format(format!(
                 "RawDecodeSession::decode_into_planes_strided expected {count} plane(s) and stride(s), got {} plane(s) and {} stride(s)",
@@ -1896,12 +1898,6 @@ where
         &mut self, planes: &mut [&mut [u8]], strides: &[usize],
         layout: &[PlaneInfo; MAX_COMPONENTS]
     ) -> Result<(), DecodeErrors> {
-        if self.decoder.raw_pull_state.phase == RawPullPhase::Complete {
-            self.decoder.raw_pull_state = RawPullState {
-                input_complete: self.decoder.raw_pull_state.input_complete,
-                ..RawPullState::default()
-            };
-        }
         if self.decoder.is_progressive {
             return self.decode_progressive_whole_with_strides(planes, strides, layout);
         }
@@ -4278,6 +4274,12 @@ where
             state.progressive_checkpoint = None;
             state.progressive_fine_checkpoint = None;
         }
+    }
+
+    pub(crate) fn has_active_row_output(&self) -> bool {
+        (self.scanline_state.started && self.scanline_state.phase != ScanlinePhase::Complete)
+            || (self.raw_pull_state.owner != RawPullOwner::None
+                && self.raw_pull_state.phase != RawPullPhase::Complete)
     }
 
     pub(crate) fn abort_raw_pull_sequence(&mut self) {
