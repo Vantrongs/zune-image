@@ -253,7 +253,9 @@ impl StripDecoder {
             }
             let metadata = !matches!(marker, Marker::SOS | Marker::EOI);
             let final_scan = !decoder.is_progressive && !pending_sequential;
-            if !decoder.is_progressive {
+            if decoder.is_progressive {
+                decoder.check_progressive_marker(marker, self.scans.len())?;
+            } else {
                 decoder.check_baseline_marker(marker, final_scan, self.inter_scan_markers)?;
             }
             let result = match marker {

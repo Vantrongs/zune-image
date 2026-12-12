@@ -1594,9 +1594,23 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
             };
         }
 
-        let mut marker = first_marker;
+        let mut first = Some(first_marker);
         let mut markers_seen = 0;
         loop {
+            let marker = if let Some(marker) = first.take() {
+                marker
+            } else {
+                restore_inter_scan_on_suspend!(self.check_cancelled());
+                restore_inter_scan_on_suspend!(read_marker(
+                    &mut self.stream,
+                    self.options.strict_mode()
+                ))
+            };
+            // A stray RST between scans has no segment length. After
+            // the final scan it must still go through trailer handling.
+            if !final_scan && !self.options.strict_mode() && matches!(marker, Marker::RST(_)) {
+                continue;
+            }
             self.check_baseline_marker(marker, final_scan, markers_seen)?;
             match marker {
                 Marker::SOS if final_scan => {
@@ -1675,11 +1689,6 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 B::reset_arith_tables(&mut self.entropy_tables);
             }
             markers_seen += 1;
-            restore_inter_scan_on_suspend!(self.check_cancelled());
-            marker = restore_inter_scan_on_suspend!(read_marker(
-                &mut self.stream,
-                self.options.strict_mode()
-            ));
         }
     }
 

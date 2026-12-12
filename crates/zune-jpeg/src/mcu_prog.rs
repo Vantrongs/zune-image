@@ -362,6 +362,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         // If marker is EOI, we are done; otherwise continue scanning.
         'eoi: while marker != Marker::EOI {
+            self.check_progressive_marker(marker, self.progressive_completed_scans)?;
             match marker {
                 Marker::SOS => {
                     self.check_cancelled()?;
@@ -418,10 +419,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         }
                     }
                 }
-                Marker::RST(_) if self.options.strict_mode() => {
-                    return Err(DecodeErrors::FormatStatic("Unexpected restart after scan"));
-                }
-                Marker::RST(_n) => {
+                Marker::RST(_) => {
                     self.handle_rst(&mut stream)?;
                 }
                 _ => {
@@ -462,6 +460,23 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         self.finish_progressive_decoding(block, output, upsampler_scratch)?;
         if marker == Marker::EOI {
             self.eoi_offset = Some(self.stream_position()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_progressive_marker(
+        &self, marker: Marker, completed_scans: usize,
+    ) -> Result<(), DecodeErrors> {
+        if self.options.strict_mode() {
+            match marker {
+                Marker::RST(_) => {
+                    return Err(DecodeErrors::FormatStatic("Unexpected restart after scan"));
+                }
+                Marker::DNL if completed_scans > 1 => {
+                    return Err(DecodeErrors::FormatStatic("DNL must follow the first progressive scan"));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

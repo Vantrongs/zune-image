@@ -423,8 +423,11 @@ fn scan_data(data: &[u8]) -> Vec<core::ops::Range<usize>> {
 }
 
 fn strict_raw_rows(data: &[u8]) -> Result<RawImcuRowStatus, DecodeErrors> {
-    let mut decoder = strict_decoder(data);
-    decoder.decode_headers().unwrap();
+    raw_rows(&mut strict_decoder(data))
+}
+
+fn raw_rows(decoder: &mut JpegDecoder<ZCursor<&[u8]>>) -> Result<RawImcuRowStatus, DecodeErrors> {
+    decoder.decode_headers()?;
     let mut raw = decoder.raw_output();
     let count = raw.num_components().unwrap();
     let layout = raw.layout().unwrap();
@@ -517,7 +520,10 @@ fn strict_decoder(data: &[u8]) -> JpegDecoder<ZCursor<&[u8]>> {
 }
 
 fn strict_scanlines(data: &[u8]) -> Result<(), DecodeErrors> {
-    let mut decoder = strict_decoder(data);
+    complete_scanlines(&mut strict_decoder(data))
+}
+
+fn complete_scanlines(decoder: &mut JpegDecoder<ZCursor<&[u8]>>) -> Result<(), DecodeErrors> {
     let mut lines = decoder.scanline_output_complete();
     lines.start()?;
     assert_eq!(lines.finish()?, zune_jpeg::ScanlineStatus::Complete);
@@ -550,6 +556,19 @@ fn strict_markers_after_metadata_require_immediate_framing() {
                     "{scan:?} {gap:?}"
                 );
                 assert_eq!(strict_scanlines(&image).is_ok(), valid, "{scan:?} {gap:?}");
+                if gap == [0xff, 0xd0] && data[scan.end..].starts_with(&[0xff, 0xda]) {
+                    assert!(strict_raw_rows(&image).is_err());
+                    let make = || JpegDecoder::new(ZCursor::new(image.as_slice()));
+                    let mut packed = make();
+                    assert_eq!(packed.decode().unwrap(), strict_decoder(&data).decode().unwrap());
+                    assert_eq!(packed.eoi_offset(), Some(image.len()));
+                    let mut raw = make();
+                    assert_eq!(raw_rows(&mut raw).unwrap(), RawImcuRowStatus::Complete);
+                    assert_eq!(raw.eoi_offset(), Some(image.len()));
+                    let mut lines = make();
+                    complete_scanlines(&mut lines).unwrap();
+                    assert_eq!(lines.eoi_offset(), Some(image.len()));
+                }
             }
         }
     }
@@ -1045,6 +1064,36 @@ fn strict_arithmetic_ac_overrun_at_eof() {
             assert_eq!(raw.unwrap(), RawImcuRowStatus::NeedMoreInput);
         } else {
             assert!(matches!(raw, Err(DecodeErrors::FormatStatic("Invalid progressive AC code"))), "{raw:?}");
+        }
+    }
+}
+
+#[test]
+fn strict_progressive_dnl_only_after_first_scan() {
+    let source = progression(1, &[(&[1], 0, 0, 0, 0), (&[1], 1, 63, 0, 0)]);
+    for (index, scan) in scan_data(&source).into_iter().enumerate() {
+        for metadata in [&[][..], &[0xff, 0xfe, 0, 2]] {
+            let mut image = source.clone();
+            image.splice(
+                scan.end..scan.end,
+                metadata.iter().copied().chain([0xff, 0xdc, 0, 4, 0, 8]),
+            );
+            let valid = index == 0;
+            let expected_offset = valid.then_some(image.len());
+            let mut packed = strict_decoder(&image);
+            assert_eq!(packed.decode().is_ok(), valid);
+            assert_eq!(packed.eoi_offset(), expected_offset);
+            let mut raw = strict_decoder(&image);
+            let result = raw_rows(&mut raw);
+            if valid {
+                assert_eq!(result.unwrap(), RawImcuRowStatus::Complete);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(raw.eoi_offset(), expected_offset);
+            let mut lines = strict_decoder(&image);
+            assert_eq!(complete_scanlines(&mut lines).is_ok(), valid);
+            assert_eq!(lines.eoi_offset(), expected_offset);
         }
     }
 }
