@@ -935,19 +935,13 @@ fn strict_progressive_index_rechecks_cached_first_scan() {
 
 #[test]
 fn progressive_index_rejects_invalid_huffman_selectors_before_reading_rows() {
-    let mut dc = GRAY.to_vec();
-    assert_eq!(dc[138], 0);
-    dc[138] = 0x40;
-    let mut ac = GRAY.to_vec();
-    let second = ac
+    let second = GRAY
         .windows(2)
         .enumerate()
         .filter(|(_, b)| *b == [255, 218])
         .nth(1)
         .unwrap()
         .0;
-    ac[second + 6] = 0x04;
-
     for cached in [false, true] {
         let open = |data| {
             let mut decoder = JpegDecoder::new(ZCursor::new(data));
@@ -956,17 +950,29 @@ fn progressive_index_rejects_invalid_huffman_selectors_before_reading_rows() {
             }
             decoder.into_progressive_index(65536)
         };
-        let mut valid = open(GRAY).unwrap().unwrap();
+        // Unused selectors must be in range but need no table definition.
+        let mut unused = GRAY.to_vec();
+        unused[138] = 0x03;
+        unused[second + 6] = 0x30;
+        let mut valid = open(unused).unwrap().unwrap();
         let mut row = vec![0; valid.output_row_bytes()];
         valid.read_rows(valid.dimensions().1 - 1, &mut row).unwrap();
         assert!(valid.checkpoint_bytes() > 0);
         assert_eq!(valid.eoi_offset(), Some(GRAY.len()));
 
-        for damaged in [&dc, &ac] {
-            assert!(matches!(
-                open(damaged),
-                Err(zune_jpeg::errors::DecodeErrors::SosError(_))
-            ));
+        for offset in [138, second + 6] {
+            assert_eq!(GRAY[offset], 0);
+            for selector in [0x40, 0x04] {
+                let mut damaged = GRAY.to_vec();
+                damaged[offset] = selector;
+                assert!(
+                    matches!(
+                        open(damaged),
+                        Err(zune_jpeg::errors::DecodeErrors::SosError(_))
+                    ),
+                    "offset {offset}, selector {selector:#04x}, cached {cached}"
+                );
+            }
         }
     }
 }
@@ -1063,6 +1069,25 @@ fn damaged_strip_never_publishes_a_boundary_or_eoi() {
         assert_eq!(index.checkpoint_bytes(), 0);
         assert_eq!(index.eoi_offset(), None);
     }
+}
+
+#[test]
+fn progressive_index_fractional_sampling_depends_on_output() {
+    let data = include_bytes!("images/progressive-fractional-17x121.jpg");
+    let mut decoder = JpegDecoder::new(ZCursor::new(data));
+    assert!(!decoder.can_index_progressive().unwrap());
+
+    let luma =
+        DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::Luma);
+    decoder.set_options(luma);
+    assert!(decoder.can_index_progressive().unwrap());
+    let mut index = decoder.into_progressive_index(0).unwrap().unwrap();
+    let expected = JpegDecoder::new_with_options(ZCursor::new(data), luma)
+        .decode()
+        .unwrap();
+    let mut pixels = vec![0; expected.len()];
+    index.read_rows(0, &mut pixels).unwrap();
+    assert_eq!(pixels, expected);
 }
 
 #[test]

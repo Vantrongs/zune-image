@@ -268,18 +268,15 @@ impl StripDecoder {
         }
         let sos = decoder.capture_sos_params();
         for &k in &sos.z_order[..usize::from(sos.num_scans)] {
-            if decoder.is_progressive && !decoder.is_arithmetic && decoder.options.strict_mode() {
-                // DC refinement reads a raw bit. All other scans use one Huffman selector.
-                let invalid = if sos.spec_start == 0 {
-                    sos.succ_high == 0 && sos.dc_huff_tables[k] >= MAX_COMPONENTS
-                } else {
-                    sos.ac_huff_tables[k] >= MAX_COMPONENTS
-                };
-                if invalid {
-                    return Err(DecodeErrors::SosError(
-                        "Invalid progressive Huffman table selector".into(),
-                    ));
-                }
+            if decoder.is_progressive
+                && !decoder.is_arithmetic
+                && decoder.options.strict_mode()
+                && (sos.dc_huff_tables[k] >= MAX_COMPONENTS
+                    || sos.ac_huff_tables[k] >= MAX_COMPONENTS)
+            {
+                return Err(DecodeErrors::SosError(
+                    "Invalid progressive Huffman table selector".into(),
+                ));
             }
             if !decoder.is_progressive && self.seen[k] {
                 return Err(DecodeErrors::FormatStatic(

@@ -34,14 +34,23 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         {
             return Ok(false);
         }
+        if self.components.len() == 1 {
+            return Ok(true);
+        }
+        let (h, v) = self.scanline_sampling().unwrap();
         if let Some(scale) = self.options.jpeg_get_scale() {
             let side = DCT_BLOCK_SIZE * scale.numerator() / scale.denominator();
-            let (h, v) = self.scanline_sampling().unwrap();
-            if crate::scaled::requires_full_planes(self, side, h, v) {
-                return Ok(false);
-            }
+            return Ok(!crate::scaled::requires_full_planes(self, side, h, v));
         }
-        Ok(true)
+        if self.options.jpeg_get_out_colorspace() == ColorSpace::Luma {
+            // Native luma reads the first component without upsampling.
+            let first = &self.components[0];
+            return Ok(first.horizontal_sample == h && first.vertical_sample == v);
+        }
+        Ok(self
+            .components
+            .iter()
+            .all(|c| h % c.horizontal_sample == 0 && v % c.vertical_sample == 0))
     }
 
     /// Build a strict progressive row reader. The budget limits additional
@@ -49,8 +58,9 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Boundaries start eight strips apart and thin as the budget fills.
     /// Zero permits replay from the scan starts only.
     ///
-    /// Returns `Ok(None)` for sequential, arithmetic, 12-bit, DNL and reduced
-    /// layouts requiring full planes. Arithmetic headers require the `arith` feature.
+    /// Returns `Ok(None)` for sequential, arithmetic, 12-bit, DNL, unsupported
+    /// native sampling and reduced layouts requiring full planes.
+    /// Arithmetic headers require the `arith` feature.
     /// Check [Self::can_index_progressive] first to keep unsupported sources.
     pub fn into_progressive_index(
         mut self, checkpoint_budget: usize,
