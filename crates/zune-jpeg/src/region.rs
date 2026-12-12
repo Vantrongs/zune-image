@@ -214,11 +214,16 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     /// Leaves the decoder available for indexed or sequential decoding with its
     /// configured options. Index construction still validates the entropy and trailer.
     pub fn can_index(&mut self) -> Result<bool, DecodeErrors> {
-        let options = self.options;
-        self.options = options.set_strict_mode(true);
-        let headers = self.decode_headers();
-        self.options = options;
-        headers?;
+        if self.headers_decoded {
+            // Lenient header parsing may have substituted MultiBand.
+            self.resolve_input_colorspace(true)?;
+        } else {
+            let options = self.options;
+            self.options = options.set_strict_mode(true);
+            let headers = self.decode_headers();
+            self.options = options;
+            headers?;
+        }
 
         let start = self.scan_state.as_deref().unwrap();
         if self.info.sof != SOFMarkers::BaselineDct || start.scan_start_expects_dnl {

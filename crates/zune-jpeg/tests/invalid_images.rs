@@ -1256,6 +1256,23 @@ fn eighth_scale_keeps_ac_in_each_component_with_a_larger_transform() {
 }
 
 #[test]
+fn can_index_revalidates_lenient_input_colorspace() {
+    let image = one_mcu(&[(1, 1); 2], &[&[1, 2]]);
+    let make = || JpegDecoder::new(ZCursor::new(&image));
+    let direct = make().can_index().unwrap_err();
+    assert!(matches!(direct, DecodeErrors::Format(_)));
+
+    let mut cached = make();
+    cached.decode_headers().unwrap();
+    let colorspace = cached.input_colorspace();
+    assert!(matches!(colorspace, Some(ColorSpace::MultiBand(_))));
+    let error = cached.can_index().unwrap_err();
+    assert!(matches!(error, DecodeErrors::Format(_)));
+    assert_eq!(error.to_string(), direct.to_string());
+    assert_eq!(cached.input_colorspace(), colorspace);
+}
+
+#[test]
 fn indexed_builders_require_strict_baseline_sos_with_cached_headers() {
     let ycc = &[(1, 1); 3];
     let mut cases = vec![

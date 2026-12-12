@@ -3364,7 +3364,7 @@ where
         // break after reading the start of scan.
         // what follows is the image data
         if n == Marker::SOS {
-            self.resolve_input_colorspace()?;
+            self.input_colorspace = self.resolve_input_colorspace(self.options.strict_mode())?;
             trace!("Input colorspace {:?}", self.input_colorspace);
             self.enter_scan_state()?;
             self.headers_decoded = true;
@@ -3375,9 +3375,11 @@ where
         Ok(MarkerStep::Continue)
     }
 
-    fn resolve_input_colorspace(&mut self) -> Result<(), DecodeErrors> {
+    pub(crate) fn resolve_input_colorspace(
+        &self, strict: bool,
+    ) -> Result<ColorSpace, DecodeErrors> {
         // The rules of libjpeg-turbo's default_decompress_parms (jdapimin.c).
-        self.input_colorspace = match (self.components.len(), self.adobe_transform) {
+        let colorspace = match (self.components.len(), self.adobe_transform) {
             (1, _) => ColorSpace::Luma,
             // JFIF implies YCbCr, whatever APP14 says.
             (3, _) if self.is_jfif => ColorSpace::YCbCr,
@@ -3396,11 +3398,11 @@ where
             _ => ColorSpace::YCbCr
         };
 
-        if self.input_colorspace.num_components() > self.components.len() {
-            if self.options.strict_mode() {
+        if colorspace.num_components() > self.components.len() {
+            if strict {
                 return Err(DecodeErrors::Format(format!(
                     "Expected {} number of components but found {}",
-                    self.input_colorspace.num_components(),
+                    colorspace.num_components(),
                     self.components.len()
                 )));
             }
@@ -3411,13 +3413,13 @@ where
             {
                 warn!(
                     "Expected {} number of components but found {}; defaulting to multiband",
-                    self.input_colorspace.num_components(),
+                    colorspace.num_components(),
                     self.components.len()
                 );
-                self.input_colorspace = ColorSpace::MultiBand(component_count);
+                return Ok(ColorSpace::MultiBand(component_count));
             }
         }
-        Ok(())
+        Ok(colorspace)
     }
 
     // Read a length-prefixed marker payload and discard its body. Shared by
